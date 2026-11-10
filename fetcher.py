@@ -1767,11 +1767,20 @@ class DataFetcher:
                 'next_before': start if start > listed else None,
                 'missing_bars': sum(t not in merged for t in missing), 'venue': exchange.id}
 
-    async def chart_candles(self, symbol: str) -> Optional[Dict]:
-        """15m and 5m candles of any futures symbol for the web chart (coins no longer in the universe)."""
-        binance_symbol = self._ccxt_to_binance_symbol(symbol)
-        if not binance_symbol:
+    def chart_market(self, symbol: str) -> Optional[Dict]:
+        """A known Binance USDT perpetual, including non-ASCII instrument IDs."""
+        exchange = self.futures_exchange
+        if not exchange or not symbol.endswith('/USDT:USDT'):
             return None
+        market = (exchange.markets or {}).get(symbol)
+        return market if market and market.get('swap') else None
+
+    async def chart_candles(self, symbol: str) -> Optional[Dict]:
+        """Initial chart candles for a known Binance perpetual."""
+        market = self.chart_market(symbol)
+        if market is None:
+            return None
+        binance_symbol = market['id']
         try:
             k15, k5, k1h = await asyncio.gather(*[
                 self._rest_call(self.futures_exchange, 'fapiPublicGetKlines',

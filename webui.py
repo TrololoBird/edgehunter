@@ -677,11 +677,10 @@ class WebUI:
                         if len(detail.get(k) or []) < len(rest.get(k) or []):
                             detail[k] = rest[k]
         else:
-            # A coin from the journal that left the universe: candles from REST, no level map. eng-102: only a
-            # well-formed perp symbol (the dashboard is public: any string went to Binance REST, on the bot's limits)
-            import re
-            if not re.fullmatch(r'[A-Z0-9]{1,20}/USDT:USDT', symbol):
-                return self._json({'error': f'bad symbol {symbol[:40]}'})
+            # Journal coins outside the active universe still have chart data
+            # if Binance recognizes the perpetual. Never forward arbitrary input.
+            if self.scanner.fetcher.chart_market(symbol) is None:
+                return self._json({'error': f'unknown perpetual {symbol[:40]}'})
             detail = await self.scanner.fetcher.chart_candles(symbol)
             if detail is None:
                 return self._json({'error': f'no data for {symbol}'})
@@ -730,8 +729,7 @@ class WebUI:
         if tf not in TF_MS:
             raise web.HTTPBadRequest(text='Unsupported timeframe')
         fetcher = self.scanner.fetcher
-        exchange = fetcher.futures_exchange
-        if not exchange or symbol not in (exchange.markets or {}) or not exchange.market(symbol).get('swap'):
+        if fetcher.chart_market(symbol) is None:
             raise web.HTTPNotFound(text='Unknown futures symbol')
         step = TF_MS[tf]
         latest = int(time.time() * 1000) // step * step

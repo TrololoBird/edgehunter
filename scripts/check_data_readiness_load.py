@@ -68,8 +68,8 @@ async def scanner_pass(fetcher):
             'detectors_s': round(time.monotonic()-started, 3)}
 
 
-async def run(include_scanner=False):
-    n = CONFIG.exchange.max_pairs + CONFIG.exchange.smallcap_max
+async def run(include_scanner=False, symbols=None):
+    n = symbols or CONFIG.exchange.max_pairs + CONFIG.exchange.smallcap_max
     keys = [f'T{i}/USDT:USDT' for i in range(n)]
     slow = keys[0]
     markets = {key: {'id': f'T{i}USDT', 'info': {}} for i, key in enumerate(keys)}
@@ -159,11 +159,14 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scanner', action='store_true', help='also score and build strategy contexts')
+    parser.add_argument('--symbols', type=int, help='override the configured universe size')
     args = parser.parse_args()
+    if args.symbols is not None and args.symbols < 2:
+        parser.error('--symbols must be at least 2')
     with tempfile.TemporaryDirectory(prefix='edgehunter-readiness-load-') as tmp:
         old = os.getcwd()
         os.chdir(tmp)
         try:
-            asyncio.run(run(args.scanner))
+            asyncio.run(run(args.scanner, args.symbols))
         finally:
             os.chdir(old)
