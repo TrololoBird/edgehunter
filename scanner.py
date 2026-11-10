@@ -1540,7 +1540,7 @@ class Scanner:
         15 coins a pass, the worst first; one log line with the worst offenders."""
         try:
             now_ms = int(time.time() * 1000)
-            holes = {s: len(self.fetcher.minute_holes(md.minute_klines, md.minute_closed_until))
+            holes = {s: len(self.fetcher.minute_holes(md.final_futures_minutes(), md.minute_closed_until))
                      for s, md in list(self.market_data.items())}
             bad = sorted(((n, s) for s, n in holes.items() if n), reverse=True)
             if not bad:
@@ -1615,7 +1615,7 @@ class Scanner:
         if md is None:
             # eng-158: a small cap's card is fed by the small-cap watch
             return self.smallcap.minutes(symbol) if self.smallcap is not None else []
-        return [c for c in list(md.minute_klines) if c[0] <= md.minute_closed_until]
+        return md.final_futures_minutes()
 
     PRICE_MAX_AGE_SEC = 60
 
@@ -1763,14 +1763,19 @@ class Scanner:
         if not md.htf_loaded:
             self.fetcher.load_htf_background(symbol)
         raw, atr, candles = await asyncio.to_thread(self._build_levels, symbol)
-        minutes = list(md.minute_klines)            # closed minutes + the forming one (updated in place)
+        chart_now_ms = int(time.time() * 1000)
+        minutes = md.final_futures_minutes()
+        if md.minute_klines and md.minute_klines[-1][0] == chart_now_ms//60_000*60_000:
+            minutes.append(md.minute_klines[-1])  # Show only the actual forming minute beyond the finalized history.
 
         def forming(rows, tf_ms):
             # the in-progress candle of tf_ms built from the minute stream (the page showed 15m / 1h candles only
             # once they closed): replaces / extends the last bar of `rows`
             if not minutes:
                 return rows
-            start = int(minutes[-1][0]) // tf_ms * tf_ms
+            start = chart_now_ms // tf_ms * tf_ms
+            if minutes[-1][0] < start:
+                return rows  # Never replace a closed exchange candle with a partial minute aggregate.
             part = [m for m in minutes if m[0] >= start]
             rows = [r for r in rows if r[0] < start]
             # the minute ring holds 10h: a 4h / daily candle that began earlier opens at the previous close (its
@@ -1796,9 +1801,10 @@ class Scanner:
         from webui import card_view
         now = time.time()
         # 5m: the 4-day REST history (level-map input) extended by the live 1m stream
-        stream_5m = resample(list(md.minute_klines), 5, complete=False)   # display: the forming bar too
-        history_5m = [c for c in md.htf_5m if not stream_5m or c[0] < stream_5m[0][0]]
-        candles_5m = history_5m + stream_5m
+        stream_5m = resample(minutes, 5, chart_now_ms)
+        merged_5m = {c[0]: c for c in stream_5m}
+        merged_5m.update((c[0], c) for c in md.htf_5m)
+        candles_5m = forming([merged_5m[t] for t in sorted(merged_5m)], 300_000)
         # 1h: 4 days, so a leg of hours or days is visible whole
         # every coin has 200 closed 1h candles (md.h1); the card-only REST history was empty for the rest (no chart, no
         # events on the 1h); + the forming hour
@@ -1829,7 +1835,7 @@ class Scanner:
         return {
             'scenario': scenario,
             'symbol': symbol, 'price': price, 'atr': atr,
-            'candles_1m': [list(r) for r in md.minute_klines],
+            'candles_1m': [list(r) for r in minutes],
             'candles_15m': candles,
             'candles_5m': candles_5m,
             'candles_1h': candles_1h,

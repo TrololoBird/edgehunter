@@ -68,6 +68,7 @@ class MarketData:
     minute_klines: deque = field(default_factory=lambda: deque(maxlen=600))
     # Open time of the newest FINAL futures 1m candle (kline x=true): the last deque entry may still be running
     minute_closed_until: int = 0
+    unfinalized_minutes: set = field(default_factory=set)
     # audit C03: (open time, event time ms) of the latest futures 1m kline update - its price is as fresh as the event,
     # not as the candle's schedule
     kline_event: tuple = (0, 0.0)
@@ -222,11 +223,14 @@ class MarketData:
         if not closed:
             return
         merged = {r[0]: r for r in closed}
-        merged.update({c[0]: c for c in target})
+        partial = self.unfinalized_minutes if market == 'futures' else set()
+        merged.update({c[0]: c for c in target if c[0] not in partial or c[0] not in merged})
+        partial.difference_update(r[0] for r in closed)
         candles = sorted(merged.values(), key=lambda c: c[0])[-target.maxlen:]
         target.clear()
         target.extend(candles)
         if market == 'futures':
+            partial.intersection_update(c[0] for c in candles)
             self.minute_closed_until = max(self.minute_closed_until, closed[-1][0])
             samples = {ts: (ts, price, qv) for ts, price, qv in self.ticker_samples}
             for c in closed[-10:]:
@@ -234,6 +238,10 @@ class MarketData:
             ordered = sorted(samples.values())[-self.ticker_samples.maxlen:]
             self.ticker_samples.clear()
             self.ticker_samples.extend(ordered)
+
+    def final_futures_minutes(self):
+        return [c for c in self.minute_klines
+                if c[0] <= self.minute_closed_until and c[0] not in self.unfinalized_minutes]
 
     def seed_oi(self, samples: List[Tuple[float, float]]):
         """Older OI samples (REST history) merged under the live ones: the 5m OI change is known right after start."""
@@ -257,15 +265,27 @@ class MarketData:
             candle = [int(k['t']), float(k['o']), float(k['h']), float(k['l']), float(k['c']), float(k['q']), float(k['Q']),
                       float(k.get('v', 'nan'))]                   # base volume (coins), NaN if absent
             target = self.minute_klines if market == 'futures' else self.spot_minute_klines
+            if market == 'futures' and not k.get('x') and candle[0] <= self.minute_closed_until:
+                return  # A delayed partial must not overwrite a known close.
             if target and target[-1][0] == candle[0]:
                 target[-1] = candle
             elif not target or candle[0] > target[-1][0]:
+                if market == 'futures' and len(target) == target.maxlen:
+                    self.unfinalized_minutes.discard(target[0][0])
                 target.append(candle)
+            elif market == 'futures' and k.get('x') and candle[0] in self.unfinalized_minutes:
+                for i in range(len(target)-1, -1, -1):
+                    if target[i][0] == candle[0]:
+                        target[i] = candle
+                        break
             if market == 'futures' and target[-1][0] == candle[0]:
                 self.kline_event = (candle[0], float(event_ms or time.time() * 1000))
+                if not k.get('x'):
+                    self.unfinalized_minutes.add(candle[0])
             if k.get('x'):
                 if market == 'futures':
                     self.minute_closed_until = max(self.minute_closed_until, candle[0])
+                    self.unfinalized_minutes.discard(candle[0])
                 self._add_closed_minute(market, candle, float(k.get('v') or 0.0))
             return
 
@@ -710,11 +730,20 @@ class DataFetcher:
 
     def history_status(self, symbol: str) -> Dict:
         """Last recovery assessment; unavailable state is never a success."""
+        md = self.markets.get(symbol)
+        if md is None:
+            return {'ready': False, 'state': 'OUTSIDE_UNIVERSE', 'progress_pct': 0, 'timeframes': {}}
         status = getattr(self, '_history_status', {}).get(symbol, {
             'ready': False, 'state': 'LOADING', 'progress_pct': 0, 'timeframes': {}})
-        latest = (status.get('timeframes', {}).get('1m') or {}).get('latest_closed_ms')
-        if status['ready'] and (latest is None or time.time() * 1000 - latest - 60_000 > 90_000):
-            return dict(status, ready=False, state='STALE', error='1m history overdue')
+        if status['ready']:
+            # The websocket may have closed another minute since the last
+            # coverage scan. Don't pause a healthy symbol on an older snapshot.
+            now_ms = time.time() * 1000
+            latest = md.minute_closed_until
+            if any(latest-499*60_000 <= ts < latest for ts in md.unfinalized_minutes):
+                return dict(status, ready=False, state='DATA_GAP', error='missing 1m close')
+            if not latest or not 0 <= now_ms-latest-60_000 <= 90_000:
+                return dict(status, ready=False, state='STALE', error='1m history overdue')
         return status
 
     async def _history_recovery_loop(self):
@@ -733,12 +762,15 @@ class DataFetcher:
         fields = {'1m': 'minute_klines', '5m': 'htf_5m', '15m': 'm15_long',
                   '1h': 'h1_long', '4h': 'h4', '1d': 'd1'}
 
+        def rows_for(md, tf):
+            return md.final_futures_minutes() if tf == '1m' else getattr(md, fields[tf])
+
         def assess(symbol, md, last_error=None):
             now_ms = int(time.time() * 1000)
             market = self.futures_exchange.markets.get(symbol) or {}
             listed_ms = (market.get('info') or {}).get('onboardDate')
-            parts = {tf: coverage(getattr(md, field), tf, now_ms, listed_ms=listed_ms)
-                     for tf, field in fields.items()}
+            parts = {tf: coverage(rows_for(md, tf), tf, now_ms, listed_ms=listed_ms)
+                     for tf in fields}
             publish(symbol, md, parts, now_ms, last_error)
             return parts
 
@@ -792,7 +824,7 @@ class DataFetcher:
                         now_ms = int(time.time() * 1000)
                         market = self.futures_exchange.markets.get(symbol) or {}
                         listed_ms = (market.get('info') or {}).get('onboardDate')
-                        parts[tf] = coverage(getattr(md, fields[tf]), tf, now_ms, listed_ms=listed_ms)
+                        parts[tf] = coverage(rows_for(md, tf), tf, now_ms, listed_ms=listed_ms)
                         publish(symbol, md, dict(parts), now_ms)
                 except asyncio.CancelledError:
                     raise
@@ -1553,7 +1585,7 @@ class DataFetcher:
     async def patch_minute_holes(self, symbol: str, md, now_ms: int) -> int:
         """eng-161: refill the futures 1m holes of a universe coin from REST (a stream reconnect leaves them for good:
         seed_minutes ran only at start-up / join). Returns the minutes still missing afterwards."""
-        holes = self.minute_holes(md.minute_klines, md.minute_closed_until)
+        holes = self.minute_holes(md.final_futures_minutes(), md.minute_closed_until)
         if not holes:
             return 0
         count = min(1000, (int(md.minute_closed_until) - holes[0]) // 60_000 + 1)
@@ -1561,7 +1593,7 @@ class DataFetcher:
         if rows:
             md.seed_minutes('futures', [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[7]),
                                          float(k[10]), float(k[5])] for k in rows], now_ms)
-        return len(self.minute_holes(md.minute_klines, md.minute_closed_until))
+        return len(self.minute_holes(md.final_futures_minutes(), md.minute_closed_until))
 
     async def _fetch_oi_history(self, futures_symbol: str) -> List:
         # /futures/data/openInterestHist: weight 0, own limit of 1000 requests / 5 min
@@ -2805,8 +2837,9 @@ class DataFetcher:
         if self.footprint.stacked_imbalance(symbol, since_ms, direction, until_ms) >= cfg.stacked_levels:
             return 'imbalance'
         md = self.markets.get(symbol)
-        atr = self._zone_atr.get(symbol) or (minute_atr_15m(md.minute_klines, until_ms) if md is not None else None)
-        if md is not None and atr and absorption_in(md.minute_klines, since_ms, until_ms, direction, atr):
+        minutes = md.final_futures_minutes() if md is not None else []
+        atr = self._zone_atr.get(symbol) or minute_atr_15m(minutes, until_ms)
+        if atr and absorption_in(minutes, since_ms, until_ms, direction, atr):
             return 'absorption'
         if self.footprint.finished_auction(symbol, since_ms, until_ms, direction):
             return 'finished_auction'
@@ -2886,7 +2919,7 @@ class DataFetcher:
                 # eng-169d: a stalled Binance spot stream and no Coinbase reading = no spot reading (was 0 -> False)
                 own, cb = confirm.covered_delta(spot, start, until_ms), venue_delta(('coinbase',))
                 spot_usd = None if own is None and cb is None else (own or 0.0) + (cb or 0.0)
-        out = confirm.evaluate(strategy, direction, list(md.minute_klines), spot, oi, since_ms, until_ms,
+        out = confirm.evaluate(strategy, direction, md.final_futures_minutes(), spot, oi, since_ms, until_ms,
                                extreme_ms, orderflow, flow_usd=flow_usd, spot_usd=spot_usd)
         # the window the readings were taken over (journaled: a REST check can recompute them exactly)
         out['_oi_provenance'] = oi_reading
@@ -2942,7 +2975,7 @@ class DataFetcher:
         from strategies.ind_panel import panel, content_digest
         # a snapshot: this runs in the prewarm thread while the loop appends to the deque (a bare iteration raised
         # 'deque mutated during iteration'); list() copies it in one C call under the GIL
-        minutes = [list(c[:8]) for c in list(md.minute_klines) if c[0] + 60_000 <= until_ms]
+        minutes = [list(c[:8]) for c in md.final_futures_minutes() if c[0] + 60_000 <= until_ms]
         recent_digest = content_digest(minutes[-180:])
         out = {}
         for tf, size, hist in (('15m', 15, md.m15_long), ('1h', 60, md.h1_long)):

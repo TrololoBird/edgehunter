@@ -14,7 +14,61 @@ from history_coverage import TF_MS
 from oi_cache import OiCache
 
 
-async def run():
+async def scanner_pass(fetcher):
+    """Run the production scoring batch, process-pool maps and loop-side detectors."""
+    from scanner import Scanner
+    from scorer import signals_from_rows
+    from strategies.detect import LiveDetector
+    from strategies.loopside import LoopDetectors
+
+    markets = fetcher.markets
+    now_ms = int(time.time()*1000)
+    frames = {
+        key: fetcher._klines_to_df([[t, o, h, lo, c, v, t+899_999, qv, 0, 0, buy]
+                                   for t, o, h, lo, c, qv, buy, v in md.m15_long])
+        for key, md in markets.items()
+    }
+    finalized = {key: int(md.m15_long[-1][0]) for key, md in markets.items()}
+    tier0 = {key: md.tier0 for key, md in markets.items()}
+    funding = {key: (0.0, 0.0) for key in markets}
+    started = time.monotonic()
+    scored, rows = await asyncio.to_thread(Scanner._heavy_pass, frames, frames, funding, tier0, finalized, {})
+    scoring = time.monotonic()-started
+    assert set(rows) == set(markets)
+    scanner = Scanner.__new__(Scanner)
+    scanner.market_data, scanner._level_raw, scanner._maps_pool = markets, {}, None
+    scanner._frame_parts = Scanner._split_frame(scored)
+    jobs = [scanner._map_job(key, part, True, now_ms) for key, part in scanner._frame_parts.items()]
+    started = time.monotonic()
+    try:
+        maps = await scanner._build_maps(jobs)
+    finally:
+        if scanner._maps_pool is not None:
+            await asyncio.to_thread(scanner._maps_pool.shutdown, wait=True, cancel_futures=True)
+    maps_sec = time.monotonic()-started
+    assert set(maps) == set(markets) and all(context is not None for _, context in maps.values())
+    detector = LiveDetector()
+    def minutes(key):
+        return markets[key].final_futures_minutes()
+
+    def m15(key):
+        return markets[key].m15_long.tolist()
+    side = LoopDetectors(minutes, m15)
+    started = time.monotonic()
+    count = 0
+    for key, (_, context) in maps.items():
+        detector.set_context(key, context, now_ms)
+        md = markets[key]
+        if detector.wants(key, md.minute_closed_until, md.tier0):
+            count += len(detector.scan(key, minutes(key), md.tier0, now_ms))
+            count += len(side.scan(key, md, now_ms))
+    signals_from_rows(rows, tier0)
+    return {'scored_symbols': len(rows), 'contexts': len(maps), 'setups': count,
+            'scoring_s': round(scoring, 3), 'map_worker_s': round(maps_sec, 3),
+            'detectors_s': round(time.monotonic()-started, 3)}
+
+
+async def run(include_scanner=False):
     n = CONFIG.exchange.max_pairs + CONFIG.exchange.smallcap_max
     keys = [f'T{i}/USDT:USDT' for i in range(n)]
     slow = keys[0]
@@ -85,13 +139,14 @@ async def run():
         assert calls['candles'] == n*len(TF_MS)
         now = int(time.time()*1000)
         assert all(len(OiCache().read('binance', k, now)) >= 289 for k in keys)
+        scoring = await scanner_pass(f) if include_scanner else {}
         print(json.dumps({'symbols': n, 'candle_requests': calls['candles'],
                           'oi_history_requests': calls['oi_history'], 'max_concurrent': dict(peak),
                           'candle_ready_s': candles, 'other_symbols_polled_s': peers,
                           'all_oi_windows_ready_s': recovered, 'slow_symbol_attempts': calls[slow],
                           'loop_lag_p95_ms': round(sorted(lag)[int((len(lag)-1)*.95)], 1),
                           'loop_lag_max_ms': round(max(lag), 1),
-                          'max_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}))
+                          'max_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, **scoring}))
     finally:
         f._running = False
         for task in tasks:
@@ -100,10 +155,15 @@ async def run():
 
 
 if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--scanner', action='store_true', help='also score and build strategy contexts')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='edgehunter-readiness-load-') as tmp:
         old = os.getcwd()
         os.chdir(tmp)
         try:
-            asyncio.run(run())
+            asyncio.run(run(args.scanner))
         finally:
             os.chdir(old)
