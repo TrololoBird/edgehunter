@@ -497,11 +497,10 @@ class BybitStream(VenueStream):
         elif kind == 'tickers':
             state = self._tickers.setdefault(native, {})
             state.update({k: v for k, v in data.items() if v not in (None, '')})
-            # audit V11: the USD value and the coin count from ONE convention - the single-side pair when Bybit sends it,
-            # else the plain pair (was single-side USD with the both-side count: native 20 beside USD 1000)
+            # Keep the native ticker count consistent with the REST sampler. USD is a separate weight.
             single = _f(state.get('singleOpenInterestValue'))
             oi_usd = single or _f(state.get('openInterestValue'))
-            native = _f(state.get('singleOpenInterest')) if single else _f(state.get('openInterest'))
+            native = _f(state.get('openInterest'))
             interval = _f(state.get('fundingIntervalHour'), 8.0) or 8.0
             funding = state.get('fundingRate')
             self.sink.on_deriv(market, oi_usd=oi_usd or None,

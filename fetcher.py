@@ -896,7 +896,11 @@ class DataFetcher:
         state = self.venue_derivs.setdefault(key, {}).setdefault(venue, VenueDeriv())
         state.oi_usd, state.ts, state.oi_ts = oi_usd, ts_ms, ts_ms
         price = state.mark or self._binance_price(key)
-        value = native if native else (oi_usd / price if price else None)
+        # Bybit is a confirmation fallback: a price-derived estimate must
+        # never enter its native OI series.
+        value = native if native else (oi_usd / price if price and venue != 'bybit' else None)
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            value = None
         if value and (not state.samples or ts_ms - state.samples[-1][0] >= 10_000):
             state.samples.append((ts_ms, value))
 
@@ -968,13 +972,20 @@ class DataFetcher:
         venues = [v for v in self.BULK_DERIV_URLS if v.split('_')[0] in CONFIG.venues.enabled]
         if not venues:
             return
+        from oi_cache import OiCache
+        cache = OiCache()
+        restored = set()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
             while self._running:
                 for venue in venues:
                     try:
                         async with session.get(self.BULK_DERIV_URLS[venue]) as resp:
+                            resp.raise_for_status()
                             payload = await resp.json(content_type=None)
-                        self._apply_bulk_deriv(venue, payload)
+                        samples = self._apply_bulk_deriv(venue, payload)
+                        if venue == 'bybit':
+                            restored.intersection_update(self.markets)
+                            await self._persist_bybit_oi(cache, samples, restored)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -1020,13 +1031,30 @@ class DataFetcher:
                     logger.info(f"Coinbase products failed ({type(e).__name__} {e})")
                 await asyncio.sleep(self.COINBASE_PRODUCTS_INTERVAL_SEC)
 
+    async def _persist_bybit_oi(self, cache, samples, restored):
+        restore = set(samples) - restored
+        points = await asyncio.to_thread(cache.restore_and_write_live, 'bybit', samples, restore,
+                                         int(time.time()*1000))
+        for symbol, rows in points.items():
+            state = self.venue_derivs.get(symbol, {}).get('bybit')
+            if state is None or symbol not in self.markets:
+                continue
+            merged = dict(rows) | dict(state.samples)
+            state.samples.clear()
+            state.samples.extend(sorted(merged.items())[-state.samples.maxlen:])
+            restored.add(symbol)
+
     def _apply_bulk_deriv(self, venue: str, payload: dict):
         def num(value) -> float:
             try:
                 return float(value)
             except (TypeError, ValueError):
                 return 0.0
+        samples = {}
         if venue == 'bybit':
+            if payload.get('retCode') != 0:
+                raise ValueError(f"Bybit tickers retCode={payload.get('retCode')}")
+            ts_ms = num(payload.get('time')) or None
             for t in (payload.get('result') or {}).get('list', []):
                 market = self.symbol_map.lookup('bybit', t.get('symbol', ''))
                 if market is None:
@@ -1035,8 +1063,15 @@ class DataFetcher:
                 funding = t.get('fundingRate')
                 # singleOpenInterestValue: one side, comparable with the other venues
                 oi = num(t.get('singleOpenInterestValue')) or (num(t.get('openInterestValue')) or 0) / 2 or None   # audit E07: both sides -> one
+                native = num(t.get('openInterest'))
+                state = self.venue_derivs.get(market.key, {}).get('bybit')
+                previous = state.samples[-1][0] if state and state.samples else 0
                 self.on_deriv(market, oi_usd=oi or None, mark=num(t.get('markPrice')) or None,
-                              funding_8h=num(funding) * 8 / hours if funding not in (None, '') else None)
+                              funding_8h=num(funding) * 8 / hours if funding not in (None, '') else None,
+                              native_oi=native or None, ts_ms=ts_ms)
+                state = self.venue_derivs.get(market.key, {}).get('bybit')
+                if market.key in self.markets and state and state.samples and state.samples[-1][0] > previous:
+                    samples[market.key] = state.samples[-1]
         elif venue == 'bitget':
             for t in payload.get('data') or []:
                 market = self.symbol_map.lookup('bitget', t.get('symbol', ''))
@@ -1054,6 +1089,8 @@ class DataFetcher:
                     continue
                 hours = num(t.get('fundingRateInterval')) or 8.0
                 self.on_deriv(market, funding_8h=num(funding) * 8 / hours)
+
+        return samples
 
     DERIV_CACHE_MS = 10_000
 

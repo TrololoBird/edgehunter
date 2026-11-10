@@ -23,6 +23,27 @@ class OiCache:
             return conn.execute('SELECT ts,value FROM oi WHERE venue=? AND symbol=? AND ts>=? AND ts<=? '
                                 'ORDER BY ts', (venue, symbol, now_ms-lookback_ms, now_ms)).fetchall()
 
+    def restore_and_write_live(self, venue, samples, restore, now_ms):
+        """Restore a recent window and persist one bulk ticker response in one transaction."""
+        if not samples and not restore:
+            return {}
+        with closing(self._connect()) as conn, conn:
+            restored = {
+                symbol: conn.execute(
+                    'SELECT ts,value FROM oi WHERE venue=? AND symbol=? AND ts>=? AND ts<=? ORDER BY ts',
+                    (venue, symbol, now_ms-7_200_000, now_ms)).fetchall()
+                for symbol in restore
+            }
+            conn.executemany('INSERT OR REPLACE INTO oi VALUES (?,?,?,?,?,?)', [
+                (venue, symbol, int(ts), float(value), now_ms, 'live')
+                for symbol, (ts, value) in samples.items()
+                if 0 < int(ts) <= now_ms and math.isfinite(value) and value > 0
+            ])
+            conn.executemany('DELETE FROM oi WHERE venue=? AND symbol=? AND ts<?', [
+                (venue, symbol, now_ms-3*86_400_000) for symbol in samples
+            ])
+        return restored
+
     def write(self, venue, symbol, points, received_ms, origin):
         rows = []
         for ts, value in points:
