@@ -1207,7 +1207,9 @@ function drawCoin(fit) {
 
   const readiness = d.signal_readiness;
   const readinessText = readiness
-    ? readiness.ready ? 'История готова' : `Загрузка истории: ${readiness.progress_pct || 0}% · новые сигналы на паузе`
+    ? readiness.ready ? 'История готова'
+      : readiness.state === 'LISTING_TOO_RECENT' ? 'С момента листинга ещё не накопилось достаточно свечей · новые сигналы на паузе'
+      : `Загрузка истории: ${readiness.progress_pct || 0}% · новые сигналы на паузе`
     : 'Готовность истории не подтверждена';
   const coverageText = Object.values(readiness?.timeframes || {}).map(x =>
     `${x.timeframe}: ${x.available_bars}/${x.required_bars}, ${x.state}, пропуски ${x.missing_bars}`).join(' | ');

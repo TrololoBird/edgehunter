@@ -737,9 +737,13 @@ class DataFetcher:
 
         def assess(symbol, md, last_error=None):
             now_ms = int(time.time() * 1000)
-            parts = {tf: coverage(rows, tf, now_ms) for tf, rows in buffers(md).items()}
+            market = self.futures_exchange.markets.get(symbol) or {}
+            listed_ms = (market.get('info') or {}).get('onboardDate')
+            parts = {tf: coverage(rows, tf, now_ms, listed_ms=listed_ms) for tf, rows in buffers(md).items()}
             ready = md.baseline_ready and all(v['ready'] for v in parts.values())
-            result = {'ready': ready, 'state': 'READY' if ready else 'NOT_READY',
+            state = ('READY' if ready else 'LISTING_TOO_RECENT'
+                     if any(v['state'] == 'LISTING_TOO_RECENT' for v in parts.values()) else 'NOT_READY')
+            result = {'ready': ready, 'state': state,
                       'progress_pct': round(sum(v['progress_pct'] for v in parts.values()) / len(parts), 1),
                       'assessed_ms': now_ms, 'timeframes': parts, 'error': last_error}
             self._history_status[symbol] = result
@@ -758,7 +762,7 @@ class DataFetcher:
                                               'futures': max(md.finalized_until['futures'], fut_final)}
                         md.baseline_ready = True
                     for tf, state in parts.items():
-                        if state['ready']:
+                        if state['ready'] or state['state'] == 'LISTING_TOO_RECENT':
                             continue
                         rows = await self._fetch_klines('futures', symbol, tf, 601 if tf == '1m' else 501)
                         if not rows:

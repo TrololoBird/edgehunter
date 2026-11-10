@@ -7,7 +7,7 @@ GRACE_MS = {'1m': 90_000, '5m': 90_000, '15m': 90_000,
             '1h': 120_000, '4h': 300_000, '1d': 600_000}
 
 
-def coverage(rows, timeframe, now_ms, required=500, calculation_bars=200):
+def coverage(rows, timeframe, now_ms, required=500, calculation_bars=200, listed_ms=None):
     """Report depth, freshness and real gaps without synthesizing candles.
 
     Rows use exchange OHLCV order and opening timestamps in milliseconds.
@@ -36,6 +36,13 @@ def coverage(rows, timeframe, now_ms, required=500, calculation_bars=200):
     state = ('INVALID' if invalid else 'LOADING' if not stamps else 'DATA_GAP' if missing
              else 'STALE' if overdue > GRACE_MS[timeframe]
              else 'LOADING' if len(stamps) < required else 'READY')
+    # If the full possible interval since listing is present, more REST
+    # requests cannot create the remaining pre-listing candles.
+    if listed_ms and state == 'LOADING' and stamps:
+        first_possible = int(listed_ms) // step * step
+        possible = now_ms // step - first_possible // step
+        if 0 < possible == len(stamps) < required and stamps[0] == first_possible:
+            state = 'LISTING_TOO_RECENT'
     return {'timeframe': timeframe, 'state': state, 'ready': state == 'READY',
             'available_bars': len(stamps), 'required_bars': required,
             'progress_pct': min(100, round(100*len(stamps)/required, 1)),
