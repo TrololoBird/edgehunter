@@ -32,7 +32,7 @@ def coverage(rows, timeframe, now_ms, required=500, calculation_bars=200):
     recent = stamps[-max(required, calculation_bars):]
     missing = sum(max(0, (b-a)//step-1) for a, b in zip(recent, recent[1:]))
     latest = stamps[-1] if stamps else None
-    overdue = None if latest is None else max(0, now_ms-(latest+2*step))
+    overdue = None if latest is None else max(0, now_ms-(latest+step))
     state = ('INVALID' if invalid else 'LOADING' if not stamps else 'DATA_GAP' if missing
              else 'STALE' if overdue > GRACE_MS[timeframe]
              else 'LOADING' if len(stamps) < required else 'READY')

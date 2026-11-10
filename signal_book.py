@@ -1083,6 +1083,11 @@ class SignalBook:
         if s.entered_at:
             self._manage_trade(s, price, now, candles_of)
             return None
+        data_ready = getattr(self, 'data_ready_of', None)
+        if data_ready is not None and not data_ready(s.symbol):
+            # Existing positions were managed above. Waiting setups retain
+            # their state and do not run entry logic on incomplete candles.
+            return None
         strategy = self.strategy(s)
         if strategy is None:
             self._finish(s, 'EXPIRED', now, "the strategy no longer exists")

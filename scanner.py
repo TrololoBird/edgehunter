@@ -208,6 +208,7 @@ class Scanner:
         self.book.h4_of = lambda symbol: (lambda md: md.h4 if md else None)(self.market_data.get(symbol))
         self.book.htf_of = lambda symbol: (lambda md: (md.h1 or md.htf_klines) if md else None)(self.market_data.get(symbol))
         self.book.context_of = lambda symbol: self.detector.context.get(symbol)
+        self.book.data_ready_of = lambda symbol: self.fetcher.history_status(symbol)['ready']
         self.book.band_of = self._opposite_band
         # eng-137 (audit A02): the entry minute judged on the trades after the entry
         self.book.track_from = self.fetcher.track_from
@@ -838,6 +839,9 @@ class Scanner:
             for symbol, sig in signals:
                 if sig.get('setup') in ('PUMP START', 'DUMP START'):
                     await self._pd_enrich(symbol, sig)
+        signals = [(symbol, sig) for symbol, sig in signals
+                   if not (sig.get('is_setup') or sig.get('is_structured'))
+                   or self.fetcher.history_status(symbol)['ready']]
         current_keys = {(symbol, sig['alert_type']) for symbol, sig in signals if not sig.get('is_setup')}
         signals = self._signal_batcher.add(signals)
         persistent = [(symbol, sig) for symbol, sig in signals
@@ -846,7 +850,8 @@ class Scanner:
 
         now = time.time()
         created, entries = self.book.update(
-            persistent if warmed_up else [], _FrameLookup(self._frame_parts, self.market_data), self._price_of,
+            [(symbol, sig) for symbol, sig in persistent if self.fetcher.history_status(symbol)['ready']]
+            if warmed_up else [], _FrameLookup(self._frame_parts, self.market_data), self._price_of,
             self._minute_candles, now, confirm_of=self.fetcher.confirmations,
         )
         if self.journal:
@@ -926,6 +931,8 @@ class Scanner:
         out: List[Tuple[str, Dict]] = []
         now_ms = int(time.time() * 1000)
         for symbol, md in self.market_data.items():
+            if not self.fetcher.history_status(symbol)['ready']:
+                continue
             if not self.detector.wants(symbol, md.minute_closed_until, md.tier0):
                 continue
             bands = self.fetcher.depth.liquidity_bands(symbol)
@@ -1822,12 +1829,13 @@ class Scanner:
         return {
             'scenario': scenario,
             'symbol': symbol, 'price': price, 'atr': atr,
+            'candles_1m': [list(r) for r in md.minute_klines],
             'candles_15m': candles,
             'candles_5m': candles_5m,
             'candles_1h': candles_1h,
             # 4h / daily from their own REST histories (200 / 370 closed candles) + the forming one from the minutes
-            'candles_4h': forming([list(r) for r in md.h4][-200:], 14_400_000) if len(md.h4) else [],
-            'candles_1d': forming([list(r) for r in md.d1][-370:], 86_400_000) if len(md.d1) else [],
+            'candles_4h': forming([list(r) for r in md.h4][-500:], 14_400_000) if len(md.h4) else [],
+            'candles_1d': forming([list(r) for r in md.d1][-500:], 86_400_000) if len(md.d1) else [],
             'zones': [z.as_dict() for z in zones],
             'cards': [card_view(s, now, md.d1) for s in cards],
             'liquidations': [list(e) for e in md.liq_events if now * 1000 - e[0] <= 86_400_000][-300:],
@@ -2007,6 +2015,8 @@ class Scanner:
                            'heavy_sec': self.last_heavy_sec, 'books': len(self._hot), 'streams': rates,
                            'down': [r.split()[0] for r in rates if ' DOWN' in r],
                            'cpu_pct': cpu, 'rss_mb': rss,
+                           'history_ready': sum(self.fetcher.history_status(s)['ready'] for s in self.market_data),
+                           'history_total': len(self.market_data),
                            'gc': gc_line, 'errors': failed}
             await self._minute_hole_pass()
             logger.info(f"Health: tier0 {self.last_tier0_sec:.2f}s, scan {self.last_scan_sec:.2f}s "

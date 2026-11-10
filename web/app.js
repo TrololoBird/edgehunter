@@ -1135,7 +1135,18 @@ function drawCoin(fit) {
   }
   drawHeat();
 
+  const readiness = d.signal_readiness;
+  const readinessText = readiness
+    ? readiness.ready ? 'История готова' : `Загрузка истории: ${readiness.progress_pct || 0}% · новые сигналы на паузе`
+    : 'Готовность истории не подтверждена';
+  const coverageText = Object.values(readiness?.timeframes || {}).map(x =>
+    `${x.timeframe}: ${x.available_bars}/${x.required_bars}, ${x.state}, пропуски ${x.missing_bars}`).join(' | ');
   $('#d-title').innerHTML = `${esc(d.symbol.replace(':USDT', '').replace('/USDT', ''))} <small>${fp(d.price)} · ATR 15m ${fp(d.atr)}${d.note ? ' · монета вне текущей вселенной: без карты уровней' : d.htf_loaded ? '' : ' · 1h история ещё грузится'}</small>`;
+  const historyBadge = document.createElement('span');
+  historyBadge.textContent = ` · ${readinessText}`;
+  historyBadge.title = coverageText;
+  historyBadge.style.color = readiness?.ready ? '#4caf50' : '#ffb74d';
+  $('#d-title').appendChild(historyBadge);
   $('#legend').innerHTML = [...usedKinds].map(k => `<span><i style="background:${kindColor(k)}"></i>${esc(kindName(k))}</span>`).join('') +
     '<span class="dim">сплошные — сильные зоны (конфлюэнция ≥ 2), пунктир — слабые</span>' +
     ($('#heat-on').checked && d.heatmap ? '<span class="heat-scale" title="яркость = объём корзины к медиане своего бара (лог-шкала)"><i class="hs-bid"></i>bid <i class="hs-ask"></i>ask · ×2 … ×16+ к медиане</span>' : '');

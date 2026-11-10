@@ -658,7 +658,8 @@ class WebUI:
         h = dict(getattr(self.scanner, 'health', None) or {})
         h['process_ok'] = bool(h) and time.time() - h.get('ts', 0) < 180
         h['streams_ok'] = not h.get('down')
-        h['data_ok'] = not bool(h.get('errors'))
+        h['data_ok'] = not bool(h.get('errors')) and (
+            h.get('history_total', 0) > 0 and h.get('history_ready', 0) == h.get('history_total'))
         h['ok'] = h['process_ok'] and h['streams_ok'] and h['data_ok']
         return web.json_response(h, status=200 if h['ok'] else 503)
 
@@ -690,6 +691,7 @@ class WebUI:
             for tf in ('1m', '5m', '15m', '1h', '4h', '1d')
         }
         detail['history_coverage_scope'] = 'chart_payload'
+        detail['signal_readiness'] = self.scanner.fetcher.history_status(symbol)
         detail['journal'] = await asyncio.to_thread(self.reader.history, 'all', 48, symbol, 300)
         risk = getattr(self.scanner, 'event_risk', None)
         detail['news'] = risk.news_of(symbol) if risk else None

@@ -703,6 +703,93 @@ class DataFetcher:
         self.quality_state[('oi', symbol)] = quality(now, now, 300, 900, 'binance')
         return float(res.get('openInterest', 0.0))
 
+    def history_status(self, symbol: str) -> Dict:
+        """Last recovery assessment; unavailable state is never a success."""
+        status = getattr(self, '_history_status', {}).get(symbol, {
+            'ready': False, 'state': 'LOADING', 'progress_pct': 0, 'timeframes': {}})
+        latest = (status.get('timeframes', {}).get('1m') or {}).get('latest_closed_ms')
+        if status['ready'] and (latest is None or time.time() * 1000 - latest - 60_000 > 90_000):
+            return dict(status, ready=False, state='STALE', error='1m history overdue')
+        return status
+
+    async def _history_recovery_loop(self):
+        """Recover each symbol independently with bounded REST concurrency.
+
+        This layer owns candle coverage only. OI and spot requirements are
+        evaluated by their strategy contracts; existing positions are managed
+        even while their symbol is recovering.
+        """
+        from history_coverage import coverage
+        self._history_status = {}
+        sem = asyncio.Semaphore(4)
+        parse = lambda rows: [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]),
+                               float(k[7]), float(k[10]), float(k[5])] for k in self._closed_only(rows)]
+
+        def buffers(md):
+            return {'1m': list(md.minute_klines), '5m': list(md.htf_5m),
+                    '15m': list(md.m15_long), '1h': list(md.h1_long),
+                    '4h': list(md.h4), '1d': list(md.d1)}
+
+        def assess(symbol, md, last_error=None):
+            now_ms = int(time.time() * 1000)
+            parts = {tf: coverage(rows, tf, now_ms) for tf, rows in buffers(md).items()}
+            ready = md.baseline_ready and all(v['ready'] for v in parts.values())
+            result = {'ready': ready, 'state': 'READY' if ready else 'NOT_READY',
+                      'progress_pct': round(sum(v['progress_pct'] for v in parts.values()) / len(parts), 1),
+                      'assessed_ms': now_ms, 'timeframes': parts, 'error': last_error}
+            self._history_status[symbol] = result
+            return parts
+
+        async def recover(symbol, md):
+            async with sem:
+                parts = assess(symbol, md)
+                try:
+                    if not md.baseline_ready:
+                        (spot_df, spot_final), (fut_df, fut_final) = await asyncio.gather(
+                            self._load_frame('spot', symbol), self._load_frame('futures', symbol))
+                        if fut_df is None or fut_df.is_empty():
+                            raise ValueError(f'baseline recovery empty: {symbol}')
+                        md.spot_df, md.futures_df = spot_df, fut_df
+                        md.finalized_until = {'spot': max(md.finalized_until['spot'], spot_final),
+                                              'futures': max(md.finalized_until['futures'], fut_final)}
+                        md.baseline_ready = True
+                    for tf, state in parts.items():
+                        if state['ready']:
+                            continue
+                        rows = await self._fetch_klines('futures', symbol, tf, 601 if tf == '1m' else 501)
+                        if not rows:
+                            raise ValueError(f'history recovery failed: {symbol} {tf}')
+                        normalized = parse(rows)
+                        if tf == '1m':
+                            md.seed_minutes('futures', normalized, int(time.time() * 1000))
+                        elif tf == '5m':
+                            md.htf_5m = normalized
+                        elif tf == '15m':
+                            md.m15_long = np.asarray(normalized, dtype=np.float64)
+                        elif tf == '1h':
+                            md.h1 = normalized
+                            md.h1_long = np.asarray(normalized, dtype=np.float64)
+                        elif tf == '4h':
+                            md.h4 = normalized
+                        elif tf == '1d':
+                            # Preserve deeper cup/handle history loaded separately.
+                            merged = {int(r[0]): r for r in md.d1}
+                            merged.update({int(r[0]): r for r in normalized})
+                            md.d1 = [merged[t] for t in sorted(merged)][-1500:]
+                        md.history_version += 1
+                        assess(symbol, md)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    assess(symbol, md, str(exc))
+                    errors.report('fetcher.history_recovery', exc, symbol)
+                else:
+                    assess(symbol, md)
+
+        while self._running:
+            await asyncio.gather(*(recover(symbol, md) for symbol, md in list(self.markets.items())))
+            await asyncio.sleep(30)
+
     async def _oi_loop(self):
         """
         Binance has no OI stream: poll every symbol once per oi_update_interval_sec, each at its own evenly spread
@@ -1200,19 +1287,47 @@ class DataFetcher:
             return []
         method = 'publicGetKlines' if market == 'spot' else 'fapiPublicGetKlines'
         limit = limit or CONFIG.timeframe.rest_lookback_candles
-        try:
-            return await self._rest_call(exchange, method, {
-                'symbol': exchange.market(symbol)['id'],
-                'interval': interval or CONFIG.timeframe.rest_timeframe,
-                'limit': limit,
-            }, priority=0, weight=2 if market == 'spot' else
-                # Binance futures klines: 1 below 100 candles, 2 to 499, 5 to 1000, 10 above (the 600-minute seed is 5)
-                1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10)
-        except RATE_LIMIT_ERRORS:
-            raise
-        except Exception as e:
-            errors.report('fetcher._fetch_klines', e, f"Klines fetch skipped for {symbol}")
-            return []
+        from candle_cache import CandleCache
+        from history_coverage import TF_MS
+        cache = getattr(self, '_candle_cache', None)
+        if cache is None:
+            self._candle_cache = cache = CandleCache()
+        tf = interval or CONFIG.timeframe.rest_timeframe
+        step = TF_MS.get(tf)
+        params = {'symbol': exchange.market(symbol)['id'], 'interval': tf, 'limit': limit}
+        cached = await asyncio.to_thread(cache.read, exchange.id, market, symbol, tf, limit)
+        # Resume from the last cached timestamp: overwrite that candle if it
+        # was still forming when saved, and retain the preceding closed bars.
+        contiguous = bool(step and cached and all(int(b[0])-int(a[0]) == step
+                                                  for a, b in zip(cached, cached[1:])))
+        if contiguous and len(cached) >= limit - 1:
+            params['startTime'] = int(cached[-1][0])
+        last_error = None
+        for attempt in range(5):
+            try:
+                result = await self._rest_call(exchange, method, params, priority=0,
+                                              weight=2 if market == 'spot' else
+                                              1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10)
+                if not result:
+                    raise ValueError(f'empty candle response: {symbol} {tf}')
+                # Retain only closed exchange bars on disk. Streams maintain
+                # the live candle; no synthetic OHLC/volume is introduced.
+                now_ms = int(time.time() * 1000)
+                closed = [r for r in result if len(r) > 6 and int(r[6]) < now_ms]
+                await asyncio.to_thread(cache.write, exchange.id, market, symbol, tf, closed)
+                merged = {int(r[0]): r for r in cached} if 'startTime' in params else {}
+                merged.update({int(r[0]): r for r in result})
+                return [merged[t] for t in sorted(merged)][-limit:]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                if attempt < 4:
+                    import random
+                    await asyncio.sleep(min(30, 2 ** attempt) + random.uniform(0, 0.5))
+        errors.report('fetcher._fetch_klines', last_error, f'Candle recovery exhausted: {symbol} {tf}')
+        # Stale cache must not be presented as a successful network refresh.
+        return []
 
     async def fetch_minute_klines(self, futures_symbol: str, start_ms: int, count: int) -> Optional[List]:
         """
@@ -1261,7 +1376,7 @@ class DataFetcher:
         try:
             return await self._rest_call(
                 self.futures_exchange, 'fetch_open_interest_history', futures_symbol,
-                CONFIG.timeframe.rest_timeframe, None, CONFIG.timeframe.rest_lookback_candles, priority=0, weight=0,
+                CONFIG.timeframe.rest_timeframe, None, min(500, CONFIG.timeframe.rest_lookback_candles), priority=0, weight=0,
             )
         except RATE_LIMIT_ERRORS:
             raise
@@ -1510,18 +1625,16 @@ class DataFetcher:
                 async with sem:
                     try:
                         # limit 499 weighs 2 like 200 did: the long history of crypto_maniac's 1h systems
-                        rows = await self._rest_call(self.futures_exchange, 'fapiPublicGetKlines',
-                                                     {'symbol': binance_symbol, 'interval': '1h',
-                                                      'limit': cfg.long_history_candles}, priority=1, weight=2)
-                        rows_15m = await self._rest_call(self.futures_exchange, 'fapiPublicGetKlines',
-                                                         {'symbol': binance_symbol, 'interval': '15m',
-                                                          'limit': cfg.long_history_candles}, priority=1, weight=2)
+                        rows = await self._fetch_klines('futures', symbol, '1h', max(501, cfg.long_history_candles))
+                        rows_15m = await self._fetch_klines('futures', symbol, '15m', max(501, cfg.long_history_candles))
                     except Exception as e:
                         errors.report('fetcher.candles_1h', e, f"1h / 15m candles failed for {symbol}")
                         return
                 # the long histories as float arrays (~28 KB a coin instead of ~150 KB of candle lists: 6 GB box)
+                if not rows:
+                    return
                 hourly = parse(rows)
-                md.h1 = hourly[-cfg.h1_candles:]
+                md.h1 = hourly[-max(500, cfg.h1_candles):]
                 md.h1_long = np.asarray(hourly, dtype=np.float64)
                 md.m15_long = np.asarray(parse(rows_15m), dtype=np.float64)
                 md.h1_loaded = time.time()
@@ -1555,13 +1668,13 @@ class DataFetcher:
                     return
                 async with sem:
                     try:
-                        rows = await self._rest_call(self.futures_exchange, 'fapiPublicGetKlines',
-                                                     {'symbol': binance_symbol, 'interval': '4h', 'limit': 200},
-                                                     priority=2, weight=2)
+                        rows = await self._fetch_klines('futures', symbol, '4h', 501)
                     except Exception as e:
                         errors.report('fetcher.candles_4h', e, f"4h candles failed for {symbol}")
                         return
                 # audit D15: the same 8-field schema as the 1h REST candles (quote, taker-buy quote, base volume)
+                if not rows:
+                    return
                 md.h4 = [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[7]), float(k[10]),
                           float(k[5])] for k in self._closed_only(rows or [])]
                 md.h4_slot = slot
@@ -1590,14 +1703,12 @@ class DataFetcher:
                     return
                 async with sem:
                     try:
-                        rows = await self._rest_call(self.futures_exchange, 'fapiPublicGetKlines',
-                                                     # review V13: a 65-week cup needs its prior advance (2x) and
-                                                     # maximum handle: 3 x 455 + 56 + 2 = 1423 bars (limit <= 1500)
-                                                     {'symbol': binance_symbol, 'interval': '1d', 'limit': 1500},
-                                                     priority=2, weight=10)
+                        rows = await self._fetch_klines('futures', symbol, '1d', 1500)
                     except Exception as e:
                         errors.report('fetcher.candles_1d', e, f"daily candles failed for {symbol}")
                         return
+                if not rows:
+                    return
                 md.d1 = [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[7])]
                          for k in self._closed_only(rows or [])]
                 md.d1_day = day
@@ -1899,7 +2010,8 @@ class DataFetcher:
                     # Frames stay empty; the first kline row flags a backfill that retries the download
                     logger.warning(f"Failed to fetch baselines for {futures_symbol}: {e}")
                 finally:
-                    md.baseline_ready = True
+                    md.baseline_ready = bool(md.futures_df is not None and not md.futures_df.is_empty()
+                                             and len(md.minute_klines) >= 120)
                     done = sum(1 for s in symbols if s in self.markets and self.markets[s].baseline_ready)
                     if done % 50 == 0 or done == len(symbols):
                         logger.info(f"REST baselines: {done}/{len(symbols)}")
@@ -2026,7 +2138,7 @@ class DataFetcher:
         self._running = True
         await self._start_binance_streams(symbols)
         await self._start_venue_streams()
-        for name, loop in (('oi', self._oi_loop), ('funding-info', self._funding_info_loop),
+        for name, loop in (('history-recovery', self._history_recovery_loop), ('oi', self._oi_loop), ('funding-info', self._funding_info_loop),
                            ('bulk-deriv', self._bulk_deriv_loop), ('coinbase-prices', self._coinbase_prices_loop),
                            ('book-sync', self._book_sync_loop), ('binance-tickers', self._binance_rest_tickers_loop),
                            ('hourly-candles', self._hourly_candles_loop), ('seasonal', self._seasonal_loop),
