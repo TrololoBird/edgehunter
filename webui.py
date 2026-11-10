@@ -694,6 +694,7 @@ class WebUI:
         detail['history_coverage_scope'] = 'chart_payload'
         detail['signal_readiness'] = self.scanner.fetcher.history_status(symbol)
         detail['oi_polling'] = dict(getattr(self.scanner.fetcher, 'oi_poll_status', {}).get(symbol, {}))
+        detail['bybit_oi_history'] = dict(getattr(self.scanner.fetcher, 'bybit_oi_history_status', {}).get(symbol, {}))
         detail['journal'] = await asyncio.to_thread(self.reader.history, 'all', 48, symbol, 300)
         risk = getattr(self.scanner, 'event_risk', None)
         detail['news'] = risk.news_of(symbol) if risk else None

@@ -962,6 +962,8 @@ class DataFetcher:
         'bitget_funding': 'https://api.bitget.com/api/v2/mix/market/current-fund-rate?productType=USDT-FUTURES',
     }
     BULK_DERIV_INTERVAL_SEC = 30
+    BYBIT_OI_HISTORY_URL = 'https://api.bybit.com/v5/market/open-interest'
+    BYBIT_OI_RETRY_SEC = 300
 
     async def _bulk_deriv_loop(self):
         """
@@ -986,6 +988,9 @@ class DataFetcher:
                         if venue == 'bybit':
                             restored.intersection_update(self.markets)
                             await self._persist_bybit_oi(cache, samples, restored)
+                            task = getattr(self, '_bybit_oi_recovery_task', None)
+                            if task is None or task.done():
+                                self._bybit_oi_recovery_task = self._spawn(self._recover_bybit_oi(cache))
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -1043,6 +1048,84 @@ class DataFetcher:
             state.samples.clear()
             state.samples.extend(sorted(merged.items())[-state.samples.maxlen:])
             restored.add(symbol)
+
+    async def _recover_bybit_oi(self, cache):
+        """Fill cold starts and holes without delaying the bulk live ticker loop."""
+        import aiohttp
+        from oi_window import window_reading
+
+        status = getattr(self, 'bybit_oi_history_status', None)
+        if status is None:
+            self.bybit_oi_history_status = status = {}
+        for key in status.keys() - self.markets.keys():
+            del status[key]
+        now_ms = int(time.time() * 1000)
+        candidates = []
+        for key in self.markets:
+            market = self.symbol_map.by_key.get(key, {}).get('bybit')
+            state = self.venue_derivs.get(key, {}).get('bybit')
+            if market is None or not market.verified or state is None:
+                continue
+            entry = status.setdefault(key, {})
+            reading = window_reading(state.samples, now_ms-confirm.HOUR_MS, now_ms)
+            entry['coverage'] = reading
+            if reading['change'] is not None:
+                entry['error'] = None
+                continue
+            # A five-minute history endpoint cannot fix a stale live endpoint
+            # reliably; leave live polling running and repair missing history.
+            if reading['reason'] == 'stale_endpoint':
+                continue
+            if time.time()-entry.get('last_attempt', 0) >= self.BYBIT_OI_RETRY_SEC:
+                candidates.append((key, market.native, state, entry))
+        if not candidates:
+            return
+
+        async def recover(session, key, native, state, entry):
+            entry['last_attempt'] = time.time()
+            until = int(time.time() * 1000)
+            start = until - 75 * 60_000
+            try:
+                async with session.get(self.BYBIT_OI_HISTORY_URL, params={
+                    'category': 'linear', 'symbol': native, 'intervalTime': '5min',
+                    'startTime': start, 'endTime': until, 'limit': 20,
+                }) as response:
+                    response.raise_for_status()
+                    payload = await response.json(content_type=None)
+                result = payload.get('result') or {}
+                if payload.get('retCode') != 0 or result.get('symbol') != native or result.get('category') != 'linear':
+                    raise ValueError(f"Bybit OI history response mismatch (retCode={payload.get('retCode')})")
+                points = {}
+                for row in result.get('list') or []:
+                    ts, value = int(row['timestamp']), float(row['openInterest'])
+                    if start <= ts <= until and math.isfinite(value) and value > 0:
+                        points[ts] = value
+                if not points:
+                    raise ValueError('Bybit returned no valid historical OI points')
+                await asyncio.to_thread(cache.write, 'bybit', key, points.items(), until, 'history')
+                if key not in self.markets or self.venue_derivs.get(key, {}).get('bybit') is not state:
+                    return
+                merged = points | dict(state.samples)
+                state.samples.clear()
+                state.samples.extend(sorted(merged.items())[-state.samples.maxlen:])
+                checked = int(time.time() * 1000)
+                entry['coverage'] = window_reading(state.samples, checked-confirm.HOUR_MS, checked)
+                entry['error'] = entry['coverage']['reason']
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                entry['error'] = f'{type(exc).__name__}: {exc}'
+                errors.report('fetcher.bybit_oi_history', exc, key)
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            pending = iter(candidates)
+
+            async def worker():
+                for item in pending:
+                    await recover(session, *item)
+                    await asyncio.sleep(.25)
+
+            await asyncio.gather(*(worker() for _ in range(min(4, len(candidates)))))
 
     def _apply_bulk_deriv(self, venue: str, payload: dict):
         def num(value) -> float:
