@@ -803,7 +803,14 @@ class DataFetcher:
         workers = {}
         self.oi_poll_status = {}
 
+        from oi_cache import OiCache
+        cache = OiCache()
+
         async def worker(symbol):
+            md = self.markets.get(symbol)
+            if md is not None:
+                points = await asyncio.to_thread(cache.read, 'binance', symbol, int(time.time()*1000))
+                md.seed_oi(points)
             await asyncio.sleep(random.uniform(0, min(interval, 5)))
             state = self.oi_poll_status.setdefault(symbol, {})
             while self._running and symbol in self.markets:
@@ -831,6 +838,7 @@ class DataFetcher:
                     now_ms = time.time()*1000
                     md.open_interest = oi
                     md.record_oi(now_ms, oi)
+                    await asyncio.to_thread(cache.write, 'binance', symbol, [(now_ms, oi)], int(now_ms), 'live')
                     state.update(last_success=time.time(), sample_ms=now_ms, error=None)
                     if md.last_price:
                         self._record_venue_oi(symbol, 'binance', oi*md.last_price, now_ms, native=oi)
@@ -1452,6 +1460,9 @@ class DataFetcher:
             return
         # openInterestHist timestamps are period END times: the OI at that moment
         points = [(int(r['timestamp']), float(r.get('sumOpenInterest') or 0.0)) for r in rows or []]
+        points = [(ts, value) for ts, value in points if value > 0 and ts <= time.time()*1000]
+        from oi_cache import OiCache
+        await asyncio.to_thread(OiCache().write, 'binance', symbol, points, int(time.time()*1000), 'history')
         md.seed_oi(points)
         # the same hour (coins) under Binance's live samples in the venue aggregate: agg 1h OI works from the start
         state = self.venue_derivs.setdefault(symbol, {}).setdefault('binance', VenueDeriv())

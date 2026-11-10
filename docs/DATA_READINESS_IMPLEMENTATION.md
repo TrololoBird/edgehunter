@@ -44,3 +44,11 @@ A green import/precheck is not evidence of end-to-end readiness correctness.
 Additional isolated scenarios passed: future OI excluded, shortened/stale windows rejected, seed/live precedence, primary/fallback selection, blocked symbol not delaying a healthy symbol, cancellation cleanup, intermediate-close freshness for 1m/1h/4h/1d.
 
 Remaining OI work: persistent restart cache/backfill for OI, endpoint provenance for exchange server timestamps, strategy-by-strategy OI requirements (the current OI_EXPECT registry is not evidence of canonical need), and staging SLA/load measurement. No live restart was performed.
+
+## Durable OI cache
+
+Binance native OI is persisted to a separate SQLite WAL cache with venue/symbol/timestamp keys, receipt time and live/history provenance. Workers restore the last day from disk; REST history seeds are persisted. Historical values cannot replace live values at the same timestamp. Future/nonpositive/nonfinite samples are rejected. Three-day retention is enforced on each symbol write.
+
+Isolated persistence scenarios passed: reopened database restores samples, venue isolation, live-over-history precedence, future timestamp rejection. Candle-cache connections are now explicitly closed (SQLite connection context alone commits but does not close).
+
+Not yet complete: persistence for fallback venues, causal server timestamp capture, long-outage OI gap recovery and end-to-end staging validation.
