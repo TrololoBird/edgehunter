@@ -52,3 +52,9 @@ Binance native OI is persisted to a separate SQLite WAL cache with venue/symbol/
 Isolated persistence scenarios passed: reopened database restores samples, venue isolation, live-over-history precedence, future timestamp rejection. Candle-cache connections are now explicitly closed (SQLite connection context alone commits but does not close).
 
 Not yet complete: persistence for fallback venues, causal server timestamp capture, long-outage OI gap recovery and end-to-end staging validation.
+
+## OI outage recovery
+
+Hour-window validation now rejects internal gaps exceeding six minutes (five-minute history cadence plus one-minute tolerance). Live endpoints cannot hide an outage. Each worker repairs missing baseline/endpoint/internal coverage through the history seed path, throttled to one recovery attempt per symbol per five minutes. Baseline and worker seed requests are coalesced per symbol; shutdown cancels pending seed tasks. Recovery outcome/error is exposed in poll telemetry.
+
+Verified: complete five-minute history accepted; two hour endpoints without interior data rejected; missing interior buckets rejected; 20 concurrent seed calls issue one download and restore a covered hour. Ruff, compileall and precheck pass. Live remains unchanged.

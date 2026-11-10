@@ -842,6 +842,26 @@ class DataFetcher:
                     state.update(last_success=time.time(), sample_ms=now_ms, error=None)
                     if md.last_price:
                         self._record_venue_oi(symbol, 'binance', oi*md.last_price, now_ms, native=oi)
+                # A live endpoint does not repair a missing baseline or an
+                # internal outage. Repair the complete hour on a separate,
+                # throttled history request, then recheck actual coverage.
+                if md is not None:
+                    from oi_window import window_reading
+                    now_ms = int(time.time()*1000)
+                    reading = window_reading(list(md.oi_samples), now_ms-confirm.HOUR_MS, now_ms)
+                    state['coverage'] = reading
+                    if reading['change'] is None and time.time()-state.get('last_history_attempt', 0) >= 300:
+                        state['last_history_attempt'] = time.time()
+                        try:
+                            async with semaphore:
+                                await self._seed_oi(symbol, md)
+                            state['coverage'] = window_reading(list(md.oi_samples), now_ms-confirm.HOUR_MS, now_ms)
+                            state['history_error'] = state['coverage']['reason']
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            state['history_error'] = str(exc)
+                            errors.report('fetcher.oi_history_recovery', exc, symbol)
                 state['next_due'] = time.time() + max(0, interval-(time.monotonic()-started))
                 await asyncio.sleep(max(1, interval-(time.monotonic()-started)))
 
@@ -865,6 +885,10 @@ class DataFetcher:
             for task in workers.values():
                 task.cancel()
             await asyncio.gather(*workers.values(), return_exceptions=True)
+            seed_tasks = list(getattr(self, '_oi_seed_tasks', {}).values())
+            for task in seed_tasks:
+                task.cancel()
+            await asyncio.gather(*seed_tasks, return_exceptions=True)
 
     def _record_venue_oi(self, key: str, venue: str, oi_usd: float, ts_ms: float, native: Optional[float] = None):
         """native: the venue's own contract count when known (Binance) - audit C08: native rebuilt as USD (x last) /
@@ -1442,6 +1466,23 @@ class DataFetcher:
                         self.flow.seed_minute('binance', symbol, t, buy, max(0.0, total - buy), int(k[8]))
 
     async def _seed_oi(self, symbol: str, md: MarketData):
+        """Coalesce concurrent baseline/worker OI-history requests per symbol."""
+        tasks = getattr(self, '_oi_seed_tasks', None)
+        if tasks is None:
+            self._oi_seed_tasks = tasks = {}
+        task = tasks.get(symbol)
+        if task is None:
+            task = asyncio.create_task(self._seed_oi_download(symbol, md))
+            tasks[symbol] = task
+            def finished(done):
+                if tasks.get(symbol) is done:
+                    tasks.pop(symbol, None)
+                if not done.cancelled():
+                    done.exception()  # Retrieve even if all shielded callers cancelled.
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def _seed_oi_download(self, symbol: str, md: MarketData):
         """
         The last day of 5m OI history (289 points, weight 0): Tier-0's 5m OI change and the entries' 1h OI
         confirmation work from the start (with 3 points every confirmation of the first hour had no OI reading), and

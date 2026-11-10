@@ -31,5 +31,8 @@ def window_reading(samples, since_ms, until_ms, start_tolerance_ms=300_000, end_
         return dict(result, reason='stale_endpoint')
     if end <= start or end-start < until_ms-since_ms-end_tolerance_ms:
         return dict(result, reason='insufficient_duration')
+    timestamps = sorted(t for t in points if start <= t <= end)
+    if any(b-a > 360_000 for a, b in zip(timestamps, timestamps[1:])):
+        return dict(result, reason='internal_gap')
     result['change'] = points[end]/points[start]-1
     return result
