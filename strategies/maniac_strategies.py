@@ -22,17 +22,24 @@ def _anchor(sig: Dict, tf: str) -> Dict:
 
 def _maniac_map_targets(raw_levels, ref: float, direction: int, atr: float):
     """Local map target selection for the trendline playbooks."""
+    return _trendline_targets(merge(list(raw_levels or []), atr), ref, direction, atr)
+
+
+def _trendline_targets(zones, ref, direction, atr):
     gap = CONFIG.zones.min_target_atr * atr
-    zones = merge(list(raw_levels or []), atr)
     out, src = [], []
     for zone in sorted(zones, key=lambda z: direction * ((z.lo if direction > 0 else z.hi) - ref)):
         price = zone.lo if direction > 0 else zone.hi
-        if direction * (price - (out[-1] if out else ref)) >= gap:
+        distance = direction * (price - (out[-1] if out else ref))
+        if price > 0 and distance > 0 and distance >= gap:
             out.append(price); src.append(zone.label)
         if len(out) >= 3: break
     while len(out) < 3:
         last = out[-1] if out else ref
-        out.append(last + direction * gap); src.append('trendline ATR discovery')
+        target = last + direction * gap
+        if target <= 0 or target == last:
+            break
+        out.append(target); src.append('trendline ATR discovery')
     return out, src
 
 
@@ -342,20 +349,37 @@ class TrendlineStrategy(_System):
                         zone_lo=area[0], zone_hi=area[1], zone_src='the broken trendline: retest + 15m confirmation')
         return plan
 
+    def entry_levels(self, plan: Dict, entry: float, extreme: Optional[float], direction: int) -> Optional[CardLevels]:
+        ex = plan.get('exit') or {}
+        stop = ex.get('stop') or []
+        atr = ex.get('atr') or 0
+        if len(stop) < 2 or not entry or atr <= 0:
+            return None
+        sl = float(stop[1])
+        risk = direction * (entry-sl)
+        if sl <= 0 or risk <= 0:
+            return None
+        targets, sources = _trendline_targets(plan.get('zones') or (), entry, direction, atr)
+        if not targets:
+            return None
+        while len(targets) < 3:
+            targets.append(targets[-1])
+            sources.append(sources[-1])
+        rr = [direction * (t-entry) / risk for t in targets]
+        plan['contract_source'] = self.name + '_edwards_magee'
+        return {'entry': float(entry), 'sl': sl, 'tp1': targets[0], 'tp2': targets[1], 'tp3': targets[2],
+                'rr_tp1': rr[0], 'rr_tp2': rr[1], 'rr_blend': sum(rr)/3, 'low_rr': False, 'rr_reason': None,
+                'risk_units': 1.0, 'risk0': risk, 'stop_pierce': None, 'sl_src': ex.get('stop_src') or 'trendline',
+                'tp1_src': sources[0], 'tp2_src': sources[1], 'tp3_src': sources[2], 'zone_src': plan.get('zone_src'),
+                'range_pos': None, 'limit_entry': None, 'volume_24h': plan.get('volume_24h')}
+
 
 class TrendlineBreakStrategy(TrendlineStrategy):
     """Edwards–Magee break/retest playbook kept separate from the third-touch playbook."""
     name = 'trendline_break'
     setups = {'TL EM UP': 1, 'TL EM DOWN': -1}
 
-    def entry_levels(self, plan: Dict, entry: float, extreme: Optional[float], direction: int) -> Optional[CardLevels]:
-        ex, stop, targets = plan.get('exit') or {}, (plan.get('exit') or {}).get('stop') or [], list(plan.get('targets') or ())[:3]
-        if len(stop) < 2 or not targets or not entry: return None
-        sl, risk = float(stop[1]), direction * (entry - float(stop[1]))
-        if sl <= 0 or risk <= 0: return None
-        targets += [targets[-1]] * (3-len(targets)); rr=[direction*(t-entry)/risk for t in targets]
-        plan['contract_source']='trendline_break_edwards_magee'; src=list(plan.get('target_src') or ())+['next 1h+ level']*3
-        return {'entry':float(entry),'sl':sl,'tp1':targets[0],'tp2':targets[1],'tp3':targets[2],'rr_tp1':rr[0],'rr_tp2':rr[1],'rr_blend':sum(rr)/3,'low_rr':False,'rr_reason':None,'risk_units':1.0,'risk0':risk,'stop_pierce':None,'sl_src':ex.get('stop_src') or 'beyond broken trendline','tp1_src':src[0],'tp2_src':src[1],'tp3_src':src[2],'zone_src':plan.get('zone_src'),'range_pos':None,'limit_entry':None,'volume_24h':plan.get('volume_24h')}
+
 
 
 class TrendlineTouchStrategy(TrendlineStrategy):
@@ -363,14 +387,7 @@ class TrendlineTouchStrategy(TrendlineStrategy):
     name = 'trendline_touch'
     setups = {'TL TOUCH UP': 1, 'TL TOUCH DOWN': -1}
 
-    def entry_levels(self, plan: Dict, entry: float, extreme: Optional[float], direction: int) -> Optional[CardLevels]:
-        ex, stop, targets = plan.get('exit') or {}, (plan.get('exit') or {}).get('stop') or [], list(plan.get('targets') or ())[:3]
-        if len(stop) < 2 or not targets or not entry: return None
-        sl, risk = float(stop[1]), direction * (entry - float(stop[1]))
-        if sl <= 0 or risk <= 0: return None
-        targets += [targets[-1]] * (3-len(targets)); rr=[direction*(t-entry)/risk for t in targets]
-        plan['contract_source']='trendline_touch_edwards_magee'; src=list(plan.get('target_src') or ())+['opposite liquidity']*3
-        return {'entry':float(entry),'sl':sl,'tp1':targets[0],'tp2':targets[1],'tp3':targets[2],'rr_tp1':rr[0],'rr_tp2':rr[1],'rr_blend':sum(rr)/3,'low_rr':False,'rr_reason':None,'risk_units':1.0,'risk0':risk,'stop_pierce':None,'sl_src':ex.get('stop_src') or 'trendline band','tp1_src':src[0],'tp2_src':src[1],'tp3_src':src[2],'zone_src':plan.get('zone_src'),'range_pos':None,'limit_entry':None,'volume_24h':plan.get('volume_24h')}
+
 
 
 # ------------------------------------------------------------------------------------------------ indicator systems

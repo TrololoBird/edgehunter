@@ -35,6 +35,7 @@ Partial phases go to the watchlist; other Tier-0 anomalies are remembered for CO
 import copy
 import re
 import logging
+import math
 import time
 from strategies.ict import fvg_setup, fvg_trigger, range_position, touch_confirm, touch_trigger
 from collections import Counter
@@ -195,6 +196,20 @@ def shadow_veto(sig: Dict, reason: Optional[str]) -> Optional[str]:
         sig['shadow_veto'] = ','.join(sorted(have | {reason}))
         return None
     return reason
+
+
+def entry_geometry_ok(levels: Dict, direction: int) -> bool:
+    """A protective stop and every defined target must be on the correct side of entry."""
+    try:
+        entry, stop = levels['entry'], levels['sl']
+        if direction not in (-1, 1) or not all(math.isfinite(p) and p > 0 for p in (entry, stop)):
+            return False
+        if direction * (entry-stop) <= 0:
+            return False
+        return all(math.isfinite(t) and t > 0 and direction * (t-entry) > 0
+                   for key in ('tp1', 'tp2', 'tp3') if (t := levels.get(key)) is not None)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def card_tp1(plan: Dict) -> float:
@@ -1511,6 +1526,8 @@ class SignalBook:
                confirms: Dict) -> TrackedSignal:
         """Enter, or journal the entry that would have been taken with the veto reason (the card keeps waiting)."""
         entered_at = now_ms / 1000
+        if reason is None and not entry_geometry_ok(levels, s.direction):
+            reason = 'invalid_entry_geometry'
         if reason is None:
             from macro_calendar import blackout, live_ok
             if blackout(now_ms):
