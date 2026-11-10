@@ -750,8 +750,7 @@ class DataFetcher:
                 parts = assess(symbol, md)
                 try:
                     if not md.baseline_ready:
-                        (spot_df, spot_final), (fut_df, fut_final) = await asyncio.gather(
-                            self._load_frame('spot', symbol), self._load_frame('futures', symbol))
+                        (spot_df, spot_final), (fut_df, fut_final) = await self._load_baseline_frames(symbol)
                         if fut_df is None or fut_df.is_empty():
                             raise ValueError(f'baseline recovery empty: {symbol}')
                         md.spot_df, md.futures_df = spot_df, fut_df
@@ -1792,6 +1791,22 @@ class DataFetcher:
         df = self._attach_oi_history(self._klines_to_df(klines), oi_history)
         return df, self._last_closed_open_time(klines)
 
+    async def _load_baseline_frames(self, symbol: str):
+        """Share startup frame downloads with candle recovery for the same symbol."""
+        tasks = self.__dict__.setdefault('_baseline_frame_tasks', {})
+        task = tasks.get(symbol)
+        if task is None:
+            async def load():
+                try:
+                    return await asyncio.gather(self._load_frame('spot', symbol),
+                                                self._load_frame('futures', symbol))
+                finally:
+                    tasks.pop(symbol, None)
+
+            task = self._spawn(load())
+            tasks[symbol] = task
+        return await asyncio.shield(task)
+
     def _new_market_data(self, s: str) -> MarketData:
         return MarketData(
             symbol=s,
@@ -2229,9 +2244,7 @@ class DataFetcher:
                 return
             async with semaphore:
                 try:
-                    (spot_df, spot_final), (futures_df, futures_final) = await asyncio.gather(
-                        self._load_frame('spot', futures_symbol), self._load_frame('futures', futures_symbol)
-                    )
+                    (spot_df, spot_final), (futures_df, futures_final) = await self._load_baseline_frames(futures_symbol)
                     md.spot_df, md.futures_df = spot_df, futures_df
                     md.history_version += 1
                     await asyncio.gather(self._seed_oi(futures_symbol, md), self._seed_minutes(futures_symbol, md))
