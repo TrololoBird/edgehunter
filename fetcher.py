@@ -730,16 +730,19 @@ class DataFetcher:
         parse = lambda rows: [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]),
                                float(k[7]), float(k[10]), float(k[5])] for k in self._closed_only(rows)]
 
-        def buffers(md):
-            return {'1m': list(md.minute_klines), '5m': list(md.htf_5m),
-                    '15m': list(md.m15_long), '1h': list(md.h1_long),
-                    '4h': list(md.h4), '1d': list(md.d1)}
+        fields = {'1m': 'minute_klines', '5m': 'htf_5m', '15m': 'm15_long',
+                  '1h': 'h1_long', '4h': 'h4', '1d': 'd1'}
 
         def assess(symbol, md, last_error=None):
             now_ms = int(time.time() * 1000)
             market = self.futures_exchange.markets.get(symbol) or {}
             listed_ms = (market.get('info') or {}).get('onboardDate')
-            parts = {tf: coverage(rows, tf, now_ms, listed_ms=listed_ms) for tf, rows in buffers(md).items()}
+            parts = {tf: coverage(getattr(md, field), tf, now_ms, listed_ms=listed_ms)
+                     for tf, field in fields.items()}
+            publish(symbol, md, parts, now_ms, last_error)
+            return parts
+
+        def publish(symbol, md, parts, now_ms, last_error=None):
             ready = md.baseline_ready and all(v['ready'] for v in parts.values())
             state = ('READY' if ready else 'LISTING_TOO_RECENT'
                      if any(v['state'] == 'LISTING_TOO_RECENT' for v in parts.values()) else 'NOT_READY')
@@ -747,7 +750,6 @@ class DataFetcher:
                       'progress_pct': round(sum(v['progress_pct'] for v in parts.values()) / len(parts), 1),
                       'assessed_ms': now_ms, 'timeframes': parts, 'error': last_error}
             self._history_status[symbol] = result
-            return parts
 
         async def recover(symbol, md):
             async with sem:
@@ -764,7 +766,9 @@ class DataFetcher:
                     for tf, state in parts.items():
                         if state['ready'] or state['state'] == 'LISTING_TOO_RECENT':
                             continue
-                        rows = await self._fetch_klines('futures', symbol, tf, 601 if tf == '1m' else 501)
+                        # Allow a forming bar and the preceding bar during the
+                        # publication grace without dropping below target depth.
+                        rows = await self._fetch_klines('futures', symbol, tf, 602 if tf == '1m' else 502)
                         if not rows:
                             raise ValueError(f'history recovery failed: {symbol} {tf}')
                         normalized = parse(rows)
@@ -785,7 +789,11 @@ class DataFetcher:
                             merged.update({int(r[0]): r for r in normalized})
                             md.d1 = [merged[t] for t in sorted(merged)][-1500:]
                         md.history_version += 1
-                        assess(symbol, md)
+                        now_ms = int(time.time() * 1000)
+                        market = self.futures_exchange.markets.get(symbol) or {}
+                        listed_ms = (market.get('info') or {}).get('onboardDate')
+                        parts[tf] = coverage(getattr(md, fields[tf]), tf, now_ms, listed_ms=listed_ms)
+                        publish(symbol, md, dict(parts), now_ms)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
