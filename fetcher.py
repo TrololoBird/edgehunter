@@ -2787,23 +2787,14 @@ class DataFetcher:
             return 'finished_auction'
         return None
 
-    def _warn_no_oi(self, symbol: str, strategy: str, md: MarketData, derivs: Dict, until_ms: int):
-        """No OI reading for a confirmation: once per coin per 30 minutes (it was logged on every 10 s evaluation of an
-        open card), with what the samples looked like - oi_change() needs two samples >= 5 minutes apart inside the
-        hour and the newest one <= 3 minutes old."""
+    def _warn_no_oi(self, symbol: str, strategy: str, reading: Dict):
+        """Report the actual causal coverage failure for each fallback source."""
         now = time.time()
         if now - self._no_oi_logged.get(symbol, 0.0) < 1800:
             return
         self._no_oi_logged[symbol] = now
-        window = [t for t, v in md.oi_samples if until_ms - confirm.HOUR_MS <= t <= until_ms and v]
-        newest = max((t for t, v in md.oi_samples if t <= until_ms and v), default=0)
-        last_poll = self.oi_last_updated.get(symbol)
-        poll_age = f'{now-last_poll:.0f}s ago' if last_poll is not None else 'NOT_POLLED'
-        logger.warning(
-            f"Confirmations: no OI history for {symbol} strategy={strategy}: {len(md.oi_samples)} samples, {len(window)} in the last hour "
-            f"spanning {(window[-1] - window[0]) / 60_000 if window else 0:.1f} min, newest "
-            f"{(until_ms - newest) / 1000 if newest else float('nan'):.0f}s old, last REST poll "
-            f"{poll_age}, venues with OI {derivs['oi_venues']}")
+        logger.warning("Required OI window unavailable: symbol=%s strategy=%s reason=%s coverage=%s",
+                       symbol, strategy, reading.get('reason'), reading.get('venues'))
 
     def confirmation_oi(self, symbol: str, until_ms: int) -> Dict:
         """Primary/fallback OI windows never splice different exchange levels."""
@@ -2831,13 +2822,12 @@ class DataFetcher:
         of_since = max(extreme_ms or since_ms, until_ms - Footprint.KEEP_MINUTES * 60_000)
         orderflow = self.orderflow_confirm(symbol, of_since, until_ms, direction)
         spot = list(md.spot_minute_klines) if self._spot_symbol_for(symbol) or self.needs_alt_spot(symbol) else None
-        # Only an OI contract requests the confirmation. Preserve the source
-        # and both endpoint timestamps; aggregation remains separate telemetry.
+        # Read the in-memory OI series for analytics; only required readings can veto.
         oi_reading = self.confirmation_oi(symbol, until_ms) if confirm.OI_EXPECT.get(strategy) else {
             'change': None, 'source': None, 'reason': 'not_required'}
         oi = oi_reading['change']
-        if oi is None and confirm.OI_EXPECT.get(strategy):
-            self._warn_no_oi(symbol, strategy, md, self.deriv_snapshot(symbol, until_ms), until_ms)
+        if oi is None and 'oi' in confirm.required(strategy):
+            self._warn_no_oi(symbol, strategy, oi_reading)
         # Multi-venue deltas over the evaluate() window (since the extreme, at most the last hour): Binance's candles
         # alone called a move "against" while Bybit / OKX bought more than Binance sold
         from flow import BUY, FUTURES_VENUES, SELL

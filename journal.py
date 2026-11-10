@@ -1285,7 +1285,7 @@ class SignalJournal:
             if base is None or not strategy or not direction:
                 continue
             for name, value in json.loads(confirms or '{}').items():
-                if value is False:
+                if value is False and confirm.promotable(strategy, name):
                     groups.setdefault((strategy, name), {}).setdefault(block_of(ts_ms, direction), []).append(
                         direction * (ret - base))
         _, promoted = proven_negative(groups, CONFIG.orderflow.promote_min_clusters, CONFIG.ml.rule_fdr, seed=5)

@@ -324,8 +324,8 @@ class OrderflowConfig:
     require_orderflow_confirm: bool = False
     # CVD divergence at a reversal's extreme: the previous swing is looked for this far back
     divergence_lookback_min: int = 60
-    # Entry confirmations required by rule ('<strategy>:<confirmation>', strategies/confirm.py): a breakout needs
-    # rising OI (new positions behind it), as the D / F phases and directional impulses already do
+    # Entry confirmations required by configuration ('<strategy>:<confirmation>', strategies/confirm.py).
+    # Detector requirements are defined separately by each detector.
     required_confirmations: tuple = ()
     # strategies whose source has no confirmation rule: min_confirmations does not apply (the Turtles: eng-31)
     confirm_exempt: tuple = ('breakout',)

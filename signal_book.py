@@ -184,6 +184,8 @@ def shadow_veto(sig: Dict, reason: Optional[str]) -> Optional[str]:
     returned ('no_*' covers the detectors' required confirmations, not the structural no_data / no_leg ...)."""
     if not reason:
         return reason
+    if reason in ('no_oi_data', 'no_oi'):
+        return reason  # Explicit or promoted OI requirement, never an optional hypothesis.
     names = CONFIG.strategies.shadow_vetoes
     # eng-138: a missing entry CONFIRMATION (confirm.missing: 'no_<confirmation>', a required / journal-promoted one)
     # stays a filter in shadow as before; a setup's own required part (no_spring_test, po3_bias_required, ...) blocks

@@ -6,10 +6,8 @@ readings order-flow traders check before taking it, each recorded for every entr
 - flow       futures taker delta since the extreme (at most the last hour) agrees with the trade;
 - spot       spot taker delta over the same window agrees: real buying / selling of the coin, not only leverage
              (spot-led moves hold, perp-led ones get squeezed); 'n/a' for a coin without a spot pair;
-- oi         open interest over the last hour (OI-weighted across venues when >= 2 report, else Binance): RISING for
-             continuations (trend, momentum, breakout: new positions back the move - price and OI together), FALLING
-             for sweeps and cascade exhaustion (the stops / liquidations were flushed); 'n/a' for Wyckoff (its phases
-             score OI themselves) and absorption (absorbed market orders open positions on both sides);
+- oi         native open-interest change over the last hour on one covered venue: Binance first, Bybit fallback.
+             OI_EXPECT describes the direction tested for analytics, not a detector or entry requirement.
 - orderflow  at the extreme: stacked footprint imbalances, absorption (a heavy 1m delta against the trade that barely
              moved price), a finished auction (the footprint's extreme price traded only by the side that was pushing:
              nobody left to trade there, ATAS / Market Profile) or, for reversals, a CVD divergence (price made a new
@@ -20,11 +18,8 @@ readings order-flow traders check before taking it, each recorded for every entr
 
 Keys starting with '_' are metadata ('_window' = [since, until, extreme] ms, set by fetcher.confirmations), not readings.
 Values: True / False, the order-flow kind (a string = present), NA ('n/a') where the reading cannot exist for this
-coin / strategy. The inputs (1m candles of futures and spot, OI) are seeded from REST at start-up, so a reading is
-never missing after a restart; if one still is (a REST failure), it is None and never vetoes.
-Which confirmations an entry needs: CONFIG.orderflow.required_confirmations (by rule: a breakout needs rising OI,
-like the D / F phases and directional impulses) plus those PROMOTED by the journal once entries without them show a
-negative Edge (journal.refresh_confirm_stats). The rest are recorded and shown until stats.py proves them.
+coin / strategy. A missing reading is None. For OI, only an explicit configured or journal-promoted
+requirement makes a missing reading veto an entry. A detector may separately require OI over its own window.
 """
 from typing import Dict, Optional, Sequence, Set, Tuple
 
@@ -61,8 +56,13 @@ def required(strategy: str) -> Tuple[str, ...]:
     out = [item.split(':', 1)[1] for item in cfg.required_confirmations if item.split(':', 1)[0] in (strategy, '*')]
     if cfg.require_orderflow_confirm:
         out.append('orderflow')
-    out += [name for s, name in PROMOTED if s == strategy]
+    out += [name for s, name in PROMOTED if s == strategy and promotable(s, name)]
     return tuple(dict.fromkeys(out))
+
+
+def promotable(strategy: str, name: str) -> bool:
+    # The Turtle breakout contract has no OI filter. Its reading is for audit only.
+    return name != 'oi' or (strategy in OI_EXPECT and strategy != 'breakout')
 
 
 def required_names() -> Set[str]:
@@ -89,14 +89,15 @@ def liq_flow_missing(strategy: str, confirms: Dict, setup: str = '') -> bool:
 
 def missing(strategy: str, confirms: Dict, setup: str = '') -> Optional[str]:
     """The veto reason of the first required confirmation that is negative ('no_<name>')."""
-    # An OI-dependent playbook cannot make a valid entry decision without a
-    # fresh OI window.  Missing OI is a data-quality veto, never a neutral
-    # reading that can silently pass when the confirmation is not promoted.
-    if strategy in OI_EXPECT and confirms.get('oi') is None:
-        return 'no_oi_data'
+    needs = required(strategy)
+    # The analytics hypothesis alone does not make OI an entry dependency.
+    if 'oi' in needs:
+        oi = confirms.get('oi')
+        if oi is not True and oi is not False:
+            return 'no_oi_data'
     if confirms and liq_flow_missing(strategy, confirms, setup):
         return 'no_flow_absorb'
-    for name in required(strategy):
+    for name in needs:
         if confirms.get(name) is False:
             return f'no_{name}'
     # Order-flow practice (Trader Dale, ATAS: enter only once delta / absorption confirm the level): an entry with NOT
@@ -177,8 +178,7 @@ def evaluate(strategy: str, direction: int, minutes: Sequence[Sequence[float]],
         out['spot'] = None if spot is None else direction * spot > 0
     expect = OI_EXPECT.get(strategy)
     out['oi'] = NA if not expect else (None if oi is None else expect * oi > 0)
-    # The raw 1h OI change for every strategy (underscore keys are not confirmations): strategies without an OI
-    # hypothesis show 'n/a', but the journal keeps the reading so stats can test one
+    # Keep the raw measurement and its sign for journal analysis.
     out['_oi_1h'] = oi
     if orderflow:
         out['orderflow'] = orderflow
