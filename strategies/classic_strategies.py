@@ -19,7 +19,8 @@ class ValueAreaStrategy(_System):
     def entry_levels(self, plan: Dict, entry: float, extreme: Optional[float], direction: int) -> Optional[CardLevels]:
         ex, stop, targets = plan.get('exit') or {}, (plan.get('exit') or {}).get('stop') or [], list(plan.get('targets') or ())[:3]
         if len(stop) < 2 or not targets or not entry: return None
-        sl, risk = float(stop[1]), direction * (entry - float(stop[1]))
+        sl = float(plan['stop_ref']) if stop[0] == 'ref' else float(stop[1])
+        risk = direction * (entry - sl)
         if sl <= 0 or risk <= 0: return None
         targets += [targets[-1]] * (3-len(targets)); rr=[direction*(t-entry)/risk for t in targets]
         src=list(plan.get('target_src') or ())+['value area far edge']*3; plan['contract_source']='value_area_dalton'

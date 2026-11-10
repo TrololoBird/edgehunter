@@ -1108,7 +1108,7 @@ class SignalBook:
                 s.status = 'BIAS'
                 return None
             s.plan = self._plan(s, frames)
-            if s.plan is None or not s.plan['targets']:
+            if s.plan is None or (not s.plan.get('targets') and not s.plan.get('no_tp')):
                 self._drop(s, now, self._skip_reason.pop((s.symbol, s.group_key), 'no_leg') if s.plan is None else 'no_room')
                 return None
             if s.plan.get('missable') and s.plan['entry'] != 'confirm' and d * (price - card_tp1(s.plan)) >= 0:
@@ -1136,7 +1136,7 @@ class SignalBook:
             s.plan = {**s.plan, **s.armed['plan']}
         watch_ttl, zone_ttl, _ = strategy.ttls(self._tf(s))
         plan = s.plan
-        if plan is None or not plan['targets']:
+        if plan is None or (not plan.get('targets') and not plan.get('no_tp')):
             s.status = 'BIAS'
             if CONFIG.strategies.structural_lifetimes and not self._plan_data_ready(s.symbol, frames, now):
                 # the coin's history is not in yet (after a start: the 15m / 1h / 4h history loads in the background):
@@ -1174,12 +1174,12 @@ class SignalBook:
             self._pool2_on_invalid(s, candles_of, now_ms)
             self._finish(s, 'INVALID', now, self._invalid_reason(s, price, invalid))
             return None
-        tp1 = card_tp1(plan)
+        tp1 = None if plan.get('no_tp') else card_tp1(plan)
         # eng-108: with structural lifetimes EVERY waiting card ends once TP1 traded before an entry (its structural end;
         # the invented waiting clocks are gone)
-        tp_seen = self._tp1_since(s, candles_of, tp1, plan) if version_no(s.logic_version) >= 141 else None
+        tp_seen = self._tp1_since(s, candles_of, tp1, plan) if tp1 is not None and version_no(s.logic_version) >= 141 else None
         imp = plan.get('impulse') or {}
-        if imp.get('end') is not None and s.status != 'ZONE' and getattr(strategy, 'frozen_in_zone', False) \
+        if tp1 is not None and imp.get('end') is not None and s.status != 'ZONE' and getattr(strategy, 'frozen_in_zone', False) \
                 and abs(tp1 - imp['end']) <= 1e-9 * max(abs(tp1), 1.0):
             # eng-168e: a continuation's TP1 is the impulse's own end (ICT's prior high, extension 1.0) and its plan
             # follows a continuing impulse until price reaches the OTE zone. A new high before the pullback is the leg
@@ -1189,7 +1189,7 @@ class SignalBook:
             tp_seen = None
             if d * (price - tp1) >= 0:
                 return None
-        if (plan.get('missable') or CONFIG.strategies.structural_lifetimes) and (d * (price - tp1) >= 0
+        if tp1 is not None and (plan.get('missable') or CONFIG.strategies.structural_lifetimes) and (d * (price - tp1) >= 0
                                                                                   or tp_seen is not None):
             reasons = ', '.join(sorted(set(s.veto_log)))
             # two different failures: price never came back to the zone (the zone is too far from where the move

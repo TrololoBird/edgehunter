@@ -656,7 +656,10 @@ class WebUI:
     async def _health(self, request):
         """The last minute's Health reading as JSON; 'ok' false when it is older than 3 minutes or a venue is DOWN."""
         h = dict(getattr(self.scanner, 'health', None) or {})
-        h['ok'] = bool(h) and time.time() - h.get('ts', 0) < 180 and not h.get('down')
+        h['process_ok'] = bool(h) and time.time() - h.get('ts', 0) < 180
+        h['streams_ok'] = not h.get('down')
+        h['data_ok'] = not bool(h.get('errors'))
+        h['ok'] = h['process_ok'] and h['streams_ok'] and h['data_ok']
         return web.json_response(h, status=200 if h['ok'] else 503)
 
     async def _coin(self, request):
@@ -680,6 +683,13 @@ class WebUI:
             detail = await self.scanner.fetcher.chart_candles(symbol)
             if detail is None:
                 return self._json({'error': f'no data for {symbol}'})
+        from history_coverage import coverage
+        now_ms = int(time.time() * 1000)
+        detail['history_coverage'] = {
+            tf: coverage(detail.get(f'candles_{tf}') or [], tf, now_ms)
+            for tf in ('1m', '5m', '15m', '1h', '4h', '1d')
+        }
+        detail['history_coverage_scope'] = 'chart_payload'
         detail['journal'] = await asyncio.to_thread(self.reader.history, 'all', 48, symbol, 300)
         risk = getattr(self.scanner, 'event_risk', None)
         detail['news'] = risk.news_of(symbol) if risk else None
