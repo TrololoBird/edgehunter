@@ -807,7 +807,7 @@ class DataFetcher:
                             continue
                         # Allow a forming bar and the preceding bar during the
                         # publication grace without dropping below target depth.
-                        rows = await self._fetch_klines('futures', symbol, tf, 602 if tf == '1m' else 502)
+                        rows = await self._fetch_klines('futures', symbol, tf, 602 if tf == '1m' else 502, priority=2)
                         if not rows:
                             raise ValueError(f'history recovery failed: {symbol} {tf}')
                         normalized = parse(rows)
@@ -850,6 +850,7 @@ class DataFetcher:
         import random
         interval = CONFIG.timeframe.oi_update_interval_sec
         semaphore = asyncio.Semaphore(8)
+        history_semaphore = asyncio.Semaphore(4)
         workers = {}
         self.oi_poll_status = {}
 
@@ -903,7 +904,7 @@ class DataFetcher:
                     if reading['change'] is None and time.time()-state.get('last_history_attempt', 0) >= 300:
                         state['last_history_attempt'] = time.time()
                         try:
-                            async with semaphore:
+                            async with history_semaphore:
                                 await self._seed_oi(symbol, md)
                             state['coverage'] = window_reading(list(md.oi_samples), now_ms-confirm.HOUR_MS, now_ms)
                             state['history_error'] = state['coverage']['reason']
@@ -1511,7 +1512,7 @@ class DataFetcher:
         return split_base(self._to_spot_symbol(symbol).split('/')[0])[1]
 
     async def _fetch_klines(self, market: str, symbol: Optional[str], interval: Optional[str] = None,
-                            limit: Optional[int] = None) -> List:
+                            limit: Optional[int] = None, *, priority: int = 0) -> List:
         # Raw Binance klines (not fetch_ohlcv): they carry quote volume and taker buy quote volume
         exchange = self.spot_exchange if market == 'spot' else self.futures_exchange
         if not symbol or symbol not in exchange.markets:
@@ -1536,12 +1537,14 @@ class DataFetcher:
             current = int(time.time()*1000) // step * step
             if 0 <= current-last < limit*step:
                 params['startTime'] = last
+                params['limit'] = min(limit, (current-last)//step + 2)
         last_error = None
         for attempt in range(5):
             try:
-                result = await self._rest_call(exchange, method, params, priority=0,
-                                              weight=2 if market == 'spot' else
-                                              1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10)
+                requested = params['limit']
+                weight = (2 if market == 'spot' else 1 if requested < 100 else
+                          2 if requested < 500 else 5 if requested <= 1000 else 10)
+                result = await self._rest_call(exchange, method, params, priority=priority, weight=weight)
                 if not result:
                     raise ValueError(f'empty candle response: {symbol} {tf}')
                 # Retain only closed exchange bars on disk. Streams maintain
@@ -1554,6 +1557,7 @@ class DataFetcher:
                         # A partial or delayed resume page cannot warm the
                         # scanner. Retry against the newest page directly.
                         params.pop('startTime')
+                        params['limit'] = limit
                         raise ValueError(f'incremental candle response did not reach current window: {symbol} {tf}')
                 await asyncio.to_thread(cache.write, exchange.id, market, symbol, tf, closed)
                 merged = {int(r[0]): r for r in cached} if 'startTime' in params else {}
@@ -1941,8 +1945,8 @@ class DataFetcher:
                 async with sem:
                     try:
                         # limit 499 weighs 2 like 200 did: the long history of crypto_maniac's 1h systems
-                        rows = await self._fetch_klines('futures', symbol, '1h', max(501, cfg.long_history_candles))
-                        rows_15m = await self._fetch_klines('futures', symbol, '15m', max(501, cfg.long_history_candles))
+                        rows = await self._fetch_klines('futures', symbol, '1h', max(501, cfg.long_history_candles), priority=2)
+                        rows_15m = await self._fetch_klines('futures', symbol, '15m', max(501, cfg.long_history_candles), priority=2)
                     except Exception as e:
                         errors.report('fetcher.candles_1h', e, f"1h / 15m candles failed for {symbol}")
                         return
@@ -1984,7 +1988,7 @@ class DataFetcher:
                     return
                 async with sem:
                     try:
-                        rows = await self._fetch_klines('futures', symbol, '4h', 501)
+                        rows = await self._fetch_klines('futures', symbol, '4h', 501, priority=2)
                     except Exception as e:
                         errors.report('fetcher.candles_4h', e, f"4h candles failed for {symbol}")
                         return
@@ -2019,7 +2023,7 @@ class DataFetcher:
                     return
                 async with sem:
                     try:
-                        rows = await self._fetch_klines('futures', symbol, '1d', 1500)
+                        rows = await self._fetch_klines('futures', symbol, '1d', 1500, priority=2)
                     except Exception as e:
                         errors.report('fetcher.candles_1d', e, f"daily candles failed for {symbol}")
                         return
@@ -2281,7 +2285,7 @@ class DataFetcher:
                 if md is None:
                     return
                 async with sem:
-                    rows = await self._fetch_klines('futures', symbol, '1h', 672)
+                    rows = await self._fetch_klines('futures', symbol, '1h', 672, priority=2)
                 md.season = seasonal_factors([[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]),
                                                float(k[7]), float(k[10]), float(k[5])] for k in self._closed_only(rows or [])])
 

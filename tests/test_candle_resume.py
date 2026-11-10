@@ -33,11 +33,11 @@ class CandleResumeTest(unittest.IsolatedAsyncioTestCase):
 
     async def fetch(self, truncate=False):
         async def rest(exchange, method, params, **kwargs):
-            self.calls.append(dict(params))
+            self.calls.append(dict(params, weight=kwargs["weight"], priority=kwargs["priority"]))
             start = params.get('startTime', self.current-7*self.step)
             if truncate and len(self.calls) == 1:
                 return [self.row(start)]
-            return [self.row(t) for t in range(start, min(start+8*self.step, self.current+self.step), self.step)]
+            return [self.row(t) for t in range(start, min(start+params["limit"]*self.step, self.current+self.step), self.step)]
         self.f._rest_call = rest
         with patch('fetcher.time.time', return_value=(self.current+1000)/1000):
             return await self.f._fetch_klines('futures', self.symbol, '1m', self.limit)
@@ -47,6 +47,7 @@ class CandleResumeTest(unittest.IsolatedAsyncioTestCase):
         self.cache(latest)
         rows = await self.fetch()
         self.assertEqual(self.calls[0]['startTime'], latest)
+        self.assertEqual(self.calls[0]['limit'], 4)
         self.assertEqual([r[0] for r in rows], list(range(self.current-7*self.step, self.current+self.step, self.step)))
 
     async def test_long_outage_requests_latest_window_directly(self):
@@ -60,4 +61,5 @@ class CandleResumeTest(unittest.IsolatedAsyncioTestCase):
         rows = await self.fetch(truncate=True)
         self.assertIn('startTime', self.calls[0])
         self.assertNotIn('startTime', self.calls[1])
+        self.assertEqual(self.calls[1]['limit'], self.limit)
         self.assertEqual(rows[-1][0], self.current)
