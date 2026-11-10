@@ -1754,6 +1754,17 @@ class Scanner:
             [l for l in self._live_levels(symbol) if l.kind != 'wall']
         return levels or None
 
+    @staticmethod
+    def _chart_closed_rows(fallback, native, timeframe_ms, now_ms, limit=500):
+        """Keep the native closed exchange bar on overlap and expose the full loaded window."""
+        merged = {}
+        for rows in (fallback, native):
+            for row in rows:
+                ts = int(row[0])
+                if ts+timeframe_ms <= now_ms:
+                    merged[ts] = [ts, *(float(value) if value is not None else None for value in row[1:])]
+        return [merged[t] for t in sorted(merged)[-limit:]]
+
     async def coin_detail(self, symbol: str) -> Dict:
         """One coin for the web page: candles, the level map (the card's plan when there is one), open cards."""
         md = self.market_data[symbol]
@@ -1783,7 +1794,7 @@ class Scanner:
             o = part[0][1] if minutes[0][0] <= start or not rows else rows[-1][4]
             bar = [start, o, max(o, max(m[2] for m in part)), min(o, min(m[3] for m in part)), part[-1][4], 0.0, 0.0]
             return rows + [bar]
-        candles = forming(candles, 900_000)
+        candles = forming(self._chart_closed_rows(candles, md.m15_long, 900_000, chart_now_ms), 900_000)
         cards = [s for s in self.book.signals.values() if s.symbol == symbol]
         # the full map (all timeframes) on every chart; the card's own zone / targets / levels are drawn over it (the
         # card plan's zone list held a handful of zones - TAO 4 - and the chart lost its levels)
@@ -1808,7 +1819,8 @@ class Scanner:
         # 1h: 4 days, so a leg of hours or days is visible whole
         # every coin has 200 closed 1h candles (md.h1); the card-only REST history was empty for the rest (no chart, no
         # events on the 1h); + the forming hour
-        base_1h = list(md.h1)[-120:] if len(md.h1) >= len(md.htf_klines) else list(md.htf_klines)
+        base_1h = self._chart_closed_rows(md.htf_klines, md.h1, 3_600_000, chart_now_ms)
+        base_1h = self._chart_closed_rows(base_1h, md.h1_long, 3_600_000, chart_now_ms)
         if len(base_1h) < 24 and candles:
             # the 1h history loads a few minutes after a start (all coins, 2 requests each): until then the 1h chart
             # showed only the forming candle - the closed 15m candles grouped into complete hours stand in for it
@@ -2018,13 +2030,25 @@ class Scanner:
             if blind:
                 failed = (failed + '; ' if failed else '') + f"history gate stopped: {blind}"
             gc_line = self.watchdog.gc_text()
+            history = [self.fetcher.history_status(s) for s in self.market_data]
+            history_states = {}
+            history_intervals = {}
+            for item in history:
+                state = item['state']
+                history_states[state] = history_states.get(state, 0) + 1
+                for tf, reading in item['timeframes'].items():
+                    if not reading['ready']:
+                        by_state = history_intervals.setdefault(tf, {})
+                        state = reading['state']
+                        by_state[state] = by_state.get(state, 0) + 1
             # the same reading for /api/health (external monitoring, the dashboard's health tab)
             self.health = {'ts': time.time(), 'tier0_sec': self.last_tier0_sec, 'scan_sec': self.last_scan_sec,
                            'heavy_sec': self.last_heavy_sec, 'books': len(self._hot), 'streams': rates,
                            'down': [r.split()[0] for r in rates if ' DOWN' in r],
                            'cpu_pct': cpu, 'rss_mb': rss,
-                           'history_ready': sum(self.fetcher.history_status(s)['ready'] for s in self.market_data),
-                           'history_total': len(self.market_data),
+                           'history_ready': sum(item['ready'] for item in history),
+                           'history_total': len(history),
+                           'history_states': history_states, 'history_intervals': history_intervals,
                            'oi_polling': {
                                'scheduled': len(getattr(self.fetcher, 'oi_poll_status', {})),
                                'successful': sum(v.get('last_success') is not None
