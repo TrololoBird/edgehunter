@@ -821,8 +821,10 @@ async function loadChartHistory(initial = false) {
   const rows = chartRows(coinData);
   const state = pages.get(tf) || { rows: [], cursor: undefined, busy: false, retryAt: 0 };
   if (state.busy || Date.now() < state.retryAt || state.cursor === null || rows.length >= 10000) return;
-  if (initial && rows.length >= 500) return;
-  const before = state.cursor === undefined ? (initial ? null : rows[0]?.[0]) : state.cursor;
+  initial = state.failed?.initial ?? initial;
+  if (initial && rows.length >= 500 && !state.failed) return;
+  const before = state.failed ? state.failed.before
+    : state.cursor === undefined ? (initial ? null : rows[0]?.[0]) : state.cursor;
   const badge = $('#chart-history'), retry = $('#chart-history-retry');
   const active = () => pages === historyPages && coin === symbol && tf === interval;
   pages.set(tf, state);
@@ -836,6 +838,7 @@ async function loadChartHistory(initial = false) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const page = await response.json();
     state.retryAt = 0;
+    state.failed = null;
     state.rows.push(...page.candles);
     // The initial page may be entirely covered by the scanner payload.
     const first = rows[0]?.[0];
@@ -849,6 +852,7 @@ async function loadChartHistory(initial = false) {
       drawCoin(initial && !rows.length);
     }
   } catch (error) {
+    state.failed = { before, initial };
     state.retryAt = Date.now() + 5000;
     state.note = `Не удалось загрузить свечи Binance Perp (${error.message}).`;
     if (active()) { badge.textContent = state.note; retry.hidden = false; }
