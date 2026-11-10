@@ -806,8 +806,72 @@ let shownZones = [];     // the zones drawn as boxes on the canvas (drawZoneBoxe
 let oiSeries = null, cvdSeries = null, cvdSpotSeries = null, demoTrades = [], seriesMarkers = null;
 const tzShift = -new Date().getTimezoneOffset() * 60;
 
+const candleTf = { 1: '1m', 5: '5m', 15: '15m', 60: '1h', 240: '4h', 1440: '1d' };
+let historyPages = new Map();
+let renderedCandles = [];
+function chartRows(d) {
+  const live = d?.[`candles_${candleTf[tf]}`] || [];
+  const older = historyPages.get(tf)?.rows || [];
+  return [...new Map([...older, ...live].map(c => [c[0], c])).values()].sort((a, b) => a[0] - b[0]);
+}
+
+async function loadChartHistory(initial = false) {
+  if (!coinData || coinData.error || !coin) return;
+  const pages = historyPages, symbol = coin, interval = tf;
+  const rows = chartRows(coinData);
+  const state = pages.get(tf) || { rows: [], cursor: undefined, busy: false, retryAt: 0 };
+  if (state.busy || Date.now() < state.retryAt || state.cursor === null || rows.length >= 10000) return;
+  if (initial && rows.length >= 500) return;
+  const before = state.cursor === undefined ? (initial ? null : rows[0]?.[0]) : state.cursor;
+  const badge = $('#chart-history'), retry = $('#chart-history-retry');
+  const active = () => pages === historyPages && coin === symbol && tf === interval;
+  pages.set(tf, state);
+  state.busy = true;
+  retry.hidden = true;
+  badge.textContent = 'Загрузка свечей · Binance Perp…';
+  try {
+    const query = new URLSearchParams({ symbol, tf: candleTf[interval] });
+    if (before != null) query.set('before', before);
+    const response = await fetch('/api/candles/history?' + query);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const page = await response.json();
+    state.retryAt = 0;
+    state.rows.push(...page.candles);
+    // The initial page may be entirely covered by the scanner payload.
+    const first = rows[0]?.[0];
+    state.cursor = page.next_before == null || first == null
+      ? page.next_before : Math.min(first, page.next_before);
+    state.note = page.missing_bars
+      ? `Binance Perp: пропусков на загруженном участке — ${page.missing_bars}`
+      : state.cursor === null ? 'Binance Perp · начало доступной истории' : 'Свечи: Binance Perp';
+    if (active()) {
+      badge.textContent = state.note;
+      drawCoin(initial && !rows.length);
+    }
+  } catch (error) {
+    state.retryAt = Date.now() + 5000;
+    state.note = `Не удалось загрузить свечи Binance Perp (${error.message}).`;
+    if (active()) { badge.textContent = state.note; retry.hidden = false; }
+  } finally {
+    state.busy = false;
+  }
+  if (initial && active() && state.cursor != null && chartRows(coinData).length < 500 &&
+      !state.retryAt && before !== state.cursor) {
+    // Up to two pages for the initial depth; further pages follow scrolling.
+    if (before == null) void loadChartHistory(true);
+  }
+}
+
+$('#chart-history-retry').addEventListener('click', () => {
+  const state = historyPages.get(tf);
+  if (state) state.retryAt = 0;
+  void loadChartHistory();
+});
+
 function openCoin(symbol, leg) {
   coin = symbol;
+  historyPages = new Map(); renderedCandles = [];
+  $('#chart-history').textContent = ''; $('#chart-history-retry').hidden = true;
   if ($('#zone-tip')) $('#zone-tip').hidden = true;
   // The chart matches the card's leg: 1h candles for a 1h / 4h leg (the whole leg visible), 5m for the minute legs of
   // momentum / sweep / exhaustion / absorption / range setups, 15m otherwise
@@ -822,7 +886,14 @@ function openCoin(symbol, leg) {
       grid: { vertLines: { color: 'rgba(128,128,128,.08)' }, horzLines: { color: 'rgba(128,128,128,.08)' } },
       timeScale: { timeVisible: true, secondsVisible: false }, rightPriceScale: { scaleMargins: { top: 0.08, bottom: 0.08 } },
     });
-    chart.timeScale().subscribeVisibleLogicalRangeChange(() => requestAnimationFrame(drawHeat));
+    chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+      requestAnimationFrame(drawHeat);
+      const pages = historyPages, interval = tf;
+      if (range && range.from < 30 && renderedCandles.length) requestAnimationFrame(() => {
+        if (pages === historyPages && interval === tf &&
+            chart.timeScale().getVisibleLogicalRange()?.from < 30) void loadChartHistory();
+      });
+    });
     // OI and CVD under the candles on their own scales (lightweight-charts 4 has no panes: overlay scales with margins)
     chart.subscribeCrosshairMove(zoneTip);
     series = chart.addSeries(LightweightCharts.CandlestickSeries, { upColor: '#2ecc71', downColor: '#ff5c5c', borderVisible: false, wickUpColor: '#2ecc71', wickDownColor: '#ff5c5c', priceFormat: { type: 'price', precision: 6, minMove: 0.000001 } });
@@ -837,7 +908,9 @@ function openCoin(symbol, leg) {
 $('#d-close').addEventListener('click', () => { coin = null; $('#drawer').classList.add('hidden'); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && coin) $('#d-close').click(); });
 document.querySelectorAll('.tf').forEach(b => b.addEventListener('click', () => {
-  tf = Number(b.dataset.tf); document.querySelectorAll('.tf').forEach(x => x.classList.toggle('active', x === b)); drawCoin(true);
+  tf = Number(b.dataset.tf); $('#chart-history').textContent = historyPages.get(tf)?.note || 'Свечи: Binance Perp';
+  $('#chart-history-retry').hidden = !historyPages.get(tf)?.retryAt;
+  document.querySelectorAll('.tf').forEach(x => x.classList.toggle('active', x === b)); drawCoin(true); void loadChartHistory(true);
 }));
 
 let coinSeq = 0, htfTimer = null;
@@ -852,7 +925,7 @@ async function loadCoin(fit = false) {
     const data = await res.json();
     if (symbol !== coin || seq !== coinSeq) return;
     demoTrades = trades;
-    coinData = data; drawCoin(fit);
+    coinData = data; drawCoin(fit); if (fit) void loadChartHistory(true);
     // The 1h / 5m history is loading in the background: ask again shortly
     if (!data.htf_loaded && !data.note) htfTimer = setTimeout(() => { if (coin === symbol) loadCoin(false); }, 4000);
   } catch (err) { if (symbol === coin && seq === coinSeq) $('#d-body').innerHTML = `<div class="empty">Ошибка: ${esc(err.message)}</div>`; }
@@ -898,18 +971,6 @@ function scenarioHtml(s, price) {
     ${plan(s.long, 'ЛОНГ', 'scen-long')}${plan(s.short, 'ШОРТ', 'scen-short')}
     ${htfLine(s.htf)}${statsLine(s.trigger_stats)}
     <div class="hint">Сценарий — механические правила по уровням, не рекомендация; проверка: research/scenario_model.md, research/level_triggers.md.</div>`;
-}
-
-// 4h / 1d candles from the 1h history (UTC-aligned buckets, like the exchange's): [ts, o, h, l, c, ...]
-function aggregate(rows, minutes) {
-  if (minutes <= 60) return rows;
-  const size = minutes * 60000, out = [];
-  for (const c of rows) {
-    const t = Math.floor(c[0] / size) * size, last = out[out.length - 1];
-    if (last && last[0] === t) { last[2] = Math.max(last[2], c[2]); last[3] = Math.min(last[3], c[3]); last[4] = c[4]; }
-    else out.push([t, c[1], c[2], c[3], c[4]]);
-  }
-  return out;
 }
 
 // OI / CVD on the chart's timeframe: the 15m series (the 5m chart shows them per 15m, 1h+ resamples them)
@@ -958,13 +1019,18 @@ function zoneTip(param) {
 
 function drawCoin(fit) {
   const d = coinData; if (!d || d.error) { $('#d-body').innerHTML = `<div class="empty">${esc(d && d.error)}</div>`; return; }
-  const raw = tf === 1440 ? (d.candles_1d && d.candles_1d.length ? d.candles_1d : aggregate(d.candles_1h || [], tf))
-    : tf === 240 ? (d.candles_4h && d.candles_4h.length ? d.candles_4h : aggregate(d.candles_1h || [], tf))
-    : tf === 60 ? (d.candles_1h || []) : tf === 15 ? (d.candles_15m || []) : (d.candles_5m || []);
+  const raw = chartRows(d);
   const bars = raw.map(c => ({ time: Math.floor(c[0] / 1000) + tzShift, open: c[1], high: c[2], low: c[3], close: c[4] }));
   const precision = d.price ? Math.min(10, Math.max(2, 4 - Math.floor(Math.log10(d.price)))) : 4;
   series.applyOptions({ priceFormat: { type: 'price', precision, minMove: Math.pow(10, -precision) } });
+  const range = fit ? null : chart.timeScale().getVisibleLogicalRange();
+  const oldFirst = renderedCandles[0]?.time;
+  const offset = oldFirst == null ? 0 : bars.findIndex(b => b.time === oldFirst);
+  renderedCandles = bars;
   series.setData(bars);
+  if (range && offset > 0) chart.timeScale().setVisibleLogicalRange({
+    from: range.from + offset, to: range.to + offset,
+  });
   const barTimes = new Set(bars.map(b => b.time));
   priceLines.forEach(l => series.removePriceLine(l)); priceLines = [];
   const line = (price, color, title, style = 0, width = 1, axis = true) => {

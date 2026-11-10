@@ -21,10 +21,10 @@ class CandleCache:
                      'ts INTEGER, payload TEXT NOT NULL, PRIMARY KEY(venue,market,symbol,tf,ts))')
         return conn
 
-    def read(self, venue, market, symbol, tf, limit):
+    def read(self, venue, market, symbol, tf, limit, before=2**63-1):
         with closing(self._connect()) as conn, conn:
             rows = conn.execute('SELECT payload FROM candles WHERE venue=? AND market=? AND symbol=? AND tf=? '
-                                'ORDER BY ts DESC LIMIT ?', (venue, market, symbol, tf, limit)).fetchall()
+                                'AND ts<? ORDER BY ts DESC LIMIT ?', (venue, market, symbol, tf, before, limit)).fetchall()
         return [json.loads(r[0]) for r in reversed(rows)]
 
     def write(self, venue, market, symbol, tf, rows):

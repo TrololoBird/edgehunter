@@ -1567,6 +1567,36 @@ class DataFetcher:
         md.htf_loaded = time.time()
         return True
 
+    async def chart_candle_page(self, symbol: str, tf: str, before: int) -> dict:
+        from candle_cache import CandleCache
+        from history_coverage import TF_MS
+
+        exchange = self.futures_exchange
+        market = exchange.market(symbol)
+        listed = int((market.get('info') or {}).get('onboardDate') or 0)
+        step, limit = TF_MS[tf], 300
+        start = max(0, before - limit * step)
+        cache = getattr(self, '_candle_cache', None)
+        if cache is None:
+            self._candle_cache = cache = CandleCache()
+        key = (exchange.id, 'futures', symbol, tf)
+        cached = await asyncio.to_thread(cache.read, *key, limit, before)
+        merged = {int(r[0]): r for r in cached if int(r[0]) >= start}
+        missing = [t for t in range(start, before, step) if t + step > listed and t not in merged]
+        if missing:
+            rows = await self._rest_call(exchange, 'fapiPublicGetKlines', {
+                'symbol': market['id'], 'interval': tf, 'limit': limit,
+                'startTime': missing[0], 'endTime': missing[-1] + step - 1,
+            }, priority=3, weight=2)
+            closed = [r for r in rows if start <= int(r[0]) < before and int(r[6]) < before]
+            if closed:
+                await asyncio.to_thread(cache.write, *key, closed)
+                merged.update((int(r[0]), r) for r in closed)
+        return {'candles': [[t, *(float(r[i]) for i in (1, 2, 3, 4, 7, 10, 5))]
+                            for t, r in sorted(merged.items())],
+                'next_before': start if start > listed else None,
+                'missing_bars': sum(t not in merged for t in missing), 'venue': exchange.id}
+
     async def chart_candles(self, symbol: str) -> Optional[Dict]:
         """15m and 5m candles of any futures symbol for the web chart (coins no longer in the universe)."""
         binance_symbol = self._ccxt_to_binance_symbol(symbol)

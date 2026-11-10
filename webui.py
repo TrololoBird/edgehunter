@@ -501,6 +501,7 @@ class WebUI:
         app.router.add_get('/', self._index)
         app.router.add_get('/ws', self._ws)
         app.router.add_get('/api/coin', self._coin)
+        app.router.add_get('/api/candles/history', self._candle_history)
         app.router.add_get('/api/history', self._history)
         app.router.add_get('/api/anomaly_stats', self._anomaly_stats)
         app.router.add_get('/api/stats', self._stats)
@@ -720,6 +721,46 @@ class WebUI:
         bands = self.scanner.fetcher.depth.liquidity_bands(symbol)
         detail['densities'] = [{'price': p, 'side': side, 'usd': usd, 'since_ms': None} for p, side, usd in bands]
         return self._json(detail)
+
+    async def _candle_history(self, request):
+        from history_coverage import TF_MS
+
+        symbol, tf = request.query.get('symbol', ''), request.query.get('tf', '')
+        if tf not in TF_MS:
+            raise web.HTTPBadRequest(text='Unsupported timeframe')
+        fetcher = self.scanner.fetcher
+        exchange = fetcher.futures_exchange
+        if not exchange or symbol not in (exchange.markets or {}) or not exchange.market(symbol).get('swap'):
+            raise web.HTTPNotFound(text='Unknown futures symbol')
+        step = TF_MS[tf]
+        latest = int(time.time() * 1000) // step * step
+        try:
+            before = int(request.query.get('before', latest)) // step * step
+        except ValueError:
+            raise web.HTTPBadRequest(text='Invalid candle cursor') from None
+        if not 0 < before <= latest:
+            raise web.HTTPBadRequest(text='Invalid candle cursor')
+        pending = self.__dict__.setdefault('_chart_history_pending', {})
+        key = (symbol, tf, before)
+        task = pending.get(key)
+        if task is None:
+            if len(pending) >= 3:
+                raise web.HTTPTooManyRequests(headers={'Retry-After': '2'})
+            task = asyncio.create_task(fetcher.chart_candle_page(*key))
+            pending[key] = task
+            self._analysis_tasks.add(task)
+
+            def finished(done):
+                pending.pop(key, None)
+                self._analysis_tasks.discard(done)
+                if not done.cancelled() and (exc := done.exception()):
+                    logging.getLogger(__name__).warning('Chart history %s %s: %s', symbol, tf, exc)
+
+            task.add_done_callback(finished)
+        try:
+            return self._json(await asyncio.shield(task))
+        except Exception:
+            raise web.HTTPServiceUnavailable(text='Candle history unavailable') from None
 
     async def _history(self, request):
         kind = request.query.get('kind', 'card')
