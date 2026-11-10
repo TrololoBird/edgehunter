@@ -1519,7 +1519,7 @@ class DataFetcher:
         method = 'publicGetKlines' if market == 'spot' else 'fapiPublicGetKlines'
         limit = limit or CONFIG.timeframe.rest_lookback_candles
         from candle_cache import CandleCache
-        from history_coverage import TF_MS
+        from history_coverage import GRACE_MS, TF_MS
         cache = getattr(self, '_candle_cache', None)
         if cache is None:
             self._candle_cache = cache = CandleCache()
@@ -1527,12 +1527,15 @@ class DataFetcher:
         step = TF_MS.get(tf)
         params = {'symbol': exchange.market(symbol)['id'], 'interval': tf, 'limit': limit}
         cached = await asyncio.to_thread(cache.read, exchange.id, market, symbol, tf, limit)
-        # Resume from the last cached timestamp: overwrite that candle if it
-        # was still forming when saved, and retain the preceding closed bars.
+        # Binance returns the earliest page starting at startTime. Resume
+        # only if that page can include the present exchange interval.
         contiguous = bool(step and cached and all(int(b[0])-int(a[0]) == step
                                                   for a, b in zip(cached, cached[1:])))
         if contiguous and len(cached) >= limit - 1:
-            params['startTime'] = int(cached[-1][0])
+            last = int(cached[-1][0])
+            current = int(time.time()*1000) // step * step
+            if 0 <= current-last < limit*step:
+                params['startTime'] = last
         last_error = None
         for attempt in range(5):
             try:
@@ -1545,6 +1548,13 @@ class DataFetcher:
                 # the live candle; no synthetic OHLC/volume is introduced.
                 now_ms = int(time.time() * 1000)
                 closed = [r for r in result if len(r) > 6 and int(r[6]) < now_ms]
+                if 'startTime' in params:
+                    last = max((int(r[0]) for r in closed), default=int(cached[-1][0]))
+                    if now_ms > last + 2*step + GRACE_MS[tf]:
+                        # A partial or delayed resume page cannot warm the
+                        # scanner. Retry against the newest page directly.
+                        params.pop('startTime')
+                        raise ValueError(f'incremental candle response did not reach current window: {symbol} {tf}')
                 await asyncio.to_thread(cache.write, exchange.id, market, symbol, tf, closed)
                 merged = {int(r[0]): r for r in cached} if 'startTime' in params else {}
                 merged.update({int(r[0]): r for r in result})
