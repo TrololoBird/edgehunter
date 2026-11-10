@@ -29,3 +29,18 @@ Release blockers still requiring implementation/measurement:
 - Cold/warm readiness timing, memory/CPU/network budgets and 15-minute observation in isolated staging.
 
 A green import/precheck is not evidence of end-to-end readiness correctness.
+
+## OI development update
+
+- Replaced portfolio-wide polling barrier with independently scheduled symbol workers; concurrency stays bounded at eight REST calls.
+- Five attempts with exponential delay/jitter; cancellation stops every worker; unexpected failures are reported rather than discarded.
+- Poll telemetry exposes attempts, success, next deadline and error. Missing timestamp is `NOT_POLLED`, not age since Unix epoch.
+- OI buffer holds 512 samples, and REST seed cannot overwrite an existing live sample.
+- Hourly OI uses causal endpoints with baseline tolerance 5m and endpoint tolerance 3m. Five minutes of coverage cannot masquerade as one hour.
+- Confirmation selects a covered Binance window first, then a covered Bybit window; levels from separate venues are never spliced. Source and endpoint timestamps are journal metadata.
+- Empty/nonfinite/nonpositive OI replies cannot update successful-fetch timestamps.
+- Corrected candle freshness: a closed hourly candle is not stale simply because the next hour has not closed yet.
+
+Additional isolated scenarios passed: future OI excluded, shortened/stale windows rejected, seed/live precedence, primary/fallback selection, blocked symbol not delaying a healthy symbol, cancellation cleanup, intermediate-close freshness for 1m/1h/4h/1d.
+
+Remaining OI work: persistent restart cache/backfill for OI, endpoint provenance for exchange server timestamps, strategy-by-strategy OI requirements (the current OI_EXPECT registry is not evidence of canonical need), and staging SLA/load measurement. No live restart was performed.

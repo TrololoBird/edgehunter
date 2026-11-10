@@ -127,15 +127,9 @@ def covered_delta(minutes: Optional[Sequence[Sequence[float]]], since_ms: int, u
 
 
 def oi_change(samples: Sequence[Tuple[float, float]], since_ms: int, until_ms: int) -> Optional[float]:
-    """
-    Relative OI change from the first sample at / after since_ms to the last at / before until_ms (a listing younger
-    than the window: over its available history, at least 5 minutes). None without two such samples.
-    """
-    window = [(t, v) for t, v in samples if since_ms <= t <= until_ms and v]
-    if len(window) < 2 or window[-1][0] - window[0][0] < 5 * MINUTE_MS \
-            or until_ms - window[-1][0] > 3 * MINUTE_MS:
-        return None
-    return window[-1][1] / window[0][1] - 1
+    """Return a causal, endpoint-covered OI change for the requested duration."""
+    from oi_window import window_reading
+    return window_reading(samples, since_ms, until_ms)['change']
 
 
 def cvd_divergence(minutes: Sequence[Sequence[float]], extreme_ms: int, direction: int) -> bool:

@@ -2,6 +2,7 @@ import asyncio
 import bisect
 import gc
 import logging
+import math
 import errors
 import time
 import zlib
@@ -48,7 +49,7 @@ class MarketData:
     # Tier-0 raw samples: (ts_ms, last_price, rolling_24h_quote_volume) from the futures miniTicker (1/s),
     # and (ts_ms, open_interest). A few minutes deep.
     ticker_samples: deque = field(default_factory=lambda: deque(maxlen=400))
-    oi_samples: deque = field(default_factory=lambda: deque(maxlen=64))
+    oi_samples: deque = field(default_factory=lambda: deque(maxlen=512))
     tier0: dict = field(default_factory=dict)
     is_tier_0_anomaly: bool = False
     tier2_wanted_at: float = 0.0
@@ -236,7 +237,8 @@ class MarketData:
 
     def seed_oi(self, samples: List[Tuple[float, float]]):
         """Older OI samples (REST history) merged under the live ones: the 5m OI change is known right after start."""
-        merged = {ts: oi for ts, oi in list(self.oi_samples) + [(float(t), float(v)) for t, v in samples if v]}
+        merged = {float(t): float(v) for t, v in samples if v}
+        merged.update(dict(self.oi_samples))
         self.oi_samples.clear()
         self.oi_samples.extend(sorted(merged.items()))
         # the day of 5m points under the live ones, one per 5-minute bucket
@@ -690,6 +692,9 @@ class DataFetcher:
         try:
             res = await self._rest_call(self.futures_exchange, 'fapiPublicGetOpenInterest', {'symbol': binance_symbol},
                                         priority=1)
+            value = float(res.get('openInterest', 0))
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError('invalid openInterest response')
         except Exception as e:
             errors.report('fetcher.fetch_open_interest', e, f"OI fetch failed for {symbol}")
             self.quality_state = getattr(self, 'quality_state', {})
@@ -701,7 +706,7 @@ class DataFetcher:
         self.oi_last_updated[symbol] = now
         self.quality_state = getattr(self, 'quality_state', {})
         self.quality_state[('oi', symbol)] = quality(now, now, 300, 900, 'binance')
-        return float(res.get('openInterest', 0.0))
+        return value
 
     def history_status(self, symbol: str) -> Dict:
         """Last recovery assessment; unavailable state is never a success."""
@@ -791,43 +796,67 @@ class DataFetcher:
             await asyncio.sleep(30)
 
     async def _oi_loop(self):
-        """
-        Binance has no OI stream: poll every symbol once per oi_update_interval_sec, each at its own evenly spread
-        slot, with a few requests in flight. Sequential polling took ~0.4s per request over this link, so one pass
-        over 300 symbols took ~2 minutes and the 5m OI change often found no baseline sample.
-        """
+        """Independent symbol schedules: a slow symbol never delays every other poll."""
+        import random
         interval = CONFIG.timeframe.oi_update_interval_sec
-        in_flight = asyncio.Semaphore(8)
+        semaphore = asyncio.Semaphore(8)
+        workers = {}
+        self.oi_poll_status = {}
 
-        async def poll(symbol: str, delay: float):
-            await asyncio.sleep(delay)
-            oi = None
-            # A single transient REST/rate-limit failure must not leave a
-            # symbol without an OI point for the whole polling cycle.
-            for attempt in range(3):
-                async with in_flight:
-                    oi = await self.fetch_open_interest(symbol)
-                if oi:
-                    break
-                if attempt < 2:
-                    await asyncio.sleep(0.5 * (attempt + 1))
-            md = self.markets.get(symbol)
-            if oi and md is not None:
-                now_ms = time.time() * 1000
-                md.open_interest = oi
-                md.record_oi(now_ms, oi)
-                if md.last_price:
-                    self._record_venue_oi(symbol, 'binance', oi * md.last_price, now_ms, native=oi)
+        async def worker(symbol):
+            await asyncio.sleep(random.uniform(0, min(interval, 5)))
+            state = self.oi_poll_status.setdefault(symbol, {})
+            while self._running and symbol in self.markets:
+                started = time.monotonic()
+                oi = None
+                for attempt in range(5):
+                    if not self._running or symbol not in self.markets:
+                        return
+                    state.update(last_attempt=time.time(), attempt=attempt+1)
+                    try:
+                        async with semaphore:
+                            oi = await self.fetch_open_interest(symbol)
+                        if oi is not None and math.isfinite(oi) and oi > 0:
+                            break
+                        state['error'] = 'invalid_or_missing_open_interest'
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        state['error'] = f'{type(exc).__name__}: {exc}'
+                        errors.report('fetcher.oi_worker', exc, symbol)
+                    if attempt < 4:
+                        await asyncio.sleep(min(30, 2**attempt) + random.uniform(0, .5))
+                md = self.markets.get(symbol)
+                if oi is not None and math.isfinite(oi) and oi > 0 and md is not None:
+                    now_ms = time.time()*1000
+                    md.open_interest = oi
+                    md.record_oi(now_ms, oi)
+                    state.update(last_success=time.time(), sample_ms=now_ms, error=None)
+                    if md.last_price:
+                        self._record_venue_oi(symbol, 'binance', oi*md.last_price, now_ms, native=oi)
+                state['next_due'] = time.time() + max(0, interval-(time.monotonic()-started))
+                await asyncio.sleep(max(1, interval-(time.monotonic()-started)))
 
-        while self._running:
-            symbols = list(self.markets)
-            if not symbols:
+        try:
+            while self._running:
+                for symbol in set(workers)-set(self.markets):
+                    task = workers.pop(symbol)
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    self.oi_poll_status.pop(symbol, None)
+                for symbol in self.markets:
+                    task = workers.get(symbol)
+                    if task is not None and task.done():
+                        if not task.cancelled() and task.exception() is not None:
+                            errors.report('fetcher.oi_worker', task.exception(), symbol)
+                        workers.pop(symbol)
+                    if symbol not in workers:
+                        workers[symbol] = asyncio.create_task(worker(symbol), name=f'oi:{symbol}')
                 await asyncio.sleep(1)
-                continue
-            started = time.time()
-            step = interval / len(symbols)
-            await asyncio.gather(*[poll(s, i * step) for i, s in enumerate(symbols)], return_exceptions=True)
-            await asyncio.sleep(max(0.0, interval - (time.time() - started)))
+        finally:
+            for task in workers.values():
+                task.cancel()
+            await asyncio.gather(*workers.values(), return_exceptions=True)
 
     def _record_venue_oi(self, key: str, venue: str, oi_usd: float, ts_ms: float, native: Optional[float] = None):
         """native: the venue's own contract count when known (Binance) - audit C08: native rebuilt as USD (x last) /
@@ -2565,12 +2594,30 @@ class DataFetcher:
             return
         self._no_oi_logged[symbol] = now
         window = [t for t, v in md.oi_samples if until_ms - confirm.HOUR_MS <= t <= until_ms and v]
-        newest = md.oi_samples[-1][0] if md.oi_samples else 0
+        newest = max((t for t, v in md.oi_samples if t <= until_ms and v), default=0)
+        last_poll = self.oi_last_updated.get(symbol)
+        poll_age = f'{now-last_poll:.0f}s ago' if last_poll is not None else 'NOT_POLLED'
         logger.warning(
             f"Confirmations: no OI history for {symbol} strategy={strategy}: {len(md.oi_samples)} samples, {len(window)} in the last hour "
             f"spanning {(window[-1] - window[0]) / 60_000 if window else 0:.1f} min, newest "
             f"{(until_ms - newest) / 1000 if newest else float('nan'):.0f}s old, last REST poll "
-            f"{now - self.oi_last_updated.get(symbol, 0.0):.0f}s ago, venues with OI {derivs['oi_venues']}")
+            f"{poll_age}, venues with OI {derivs['oi_venues']}")
+
+    def confirmation_oi(self, symbol: str, until_ms: int) -> Dict:
+        """Primary/fallback OI windows never splice different exchange levels."""
+        from oi_window import window_reading
+        md = self.markets.get(symbol)
+        if md is None:
+            return {'change': None, 'source': None, 'reason': 'unknown_symbol'}
+        readings = {'binance': window_reading(list(md.oi_samples), until_ms-confirm.HOUR_MS, until_ms)}
+        bybit = self.venue_derivs.get(symbol, {}).get('bybit')
+        if bybit is not None:
+            readings['bybit'] = window_reading(list(bybit.samples), until_ms-confirm.HOUR_MS, until_ms)
+        for source in ('binance', 'bybit'):
+            reading = readings.get(source)
+            if reading is not None and reading['change'] is not None:
+                return {**reading, 'source': source, 'venues': readings}
+        return {'change': None, 'source': None, 'reason': 'no_covered_venue', 'venues': readings}
 
     def confirmations(self, symbol: str, strategy: str, direction: int, since_ms: int, until_ms: int,
                       extreme_ms: Optional[int] = None) -> Dict:
@@ -2582,15 +2629,13 @@ class DataFetcher:
         of_since = max(extreme_ms or since_ms, until_ms - Footprint.KEEP_MINUTES * 60_000)
         orderflow = self.orderflow_confirm(symbol, of_since, until_ms, direction)
         spot = list(md.spot_minute_klines) if self._spot_symbol_for(symbol) or self.needs_alt_spot(symbol) else None
-        # OI over the last hour: across venues (OI-weighted, as the phases' agg_oi_change_1h) when >= 2 report, else
-        # Binance's samples (seeded with the last hour at start-up); the entry is evaluated at its trigger, i.e. now
-        derivs = self.deriv_snapshot(symbol, until_ms)
-        if derivs['oi_venues'] >= 2 and derivs['agg_oi_change_1h'] is not None:
-            oi = derivs['agg_oi_change_1h']
-        else:
-            oi = confirm.oi_change(list(md.oi_samples), until_ms - confirm.HOUR_MS, until_ms)
+        # Only an OI contract requests the confirmation. Preserve the source
+        # and both endpoint timestamps; aggregation remains separate telemetry.
+        oi_reading = self.confirmation_oi(symbol, until_ms) if confirm.OI_EXPECT.get(strategy) else {
+            'change': None, 'source': None, 'reason': 'not_required'}
+        oi = oi_reading['change']
         if oi is None and confirm.OI_EXPECT.get(strategy):
-            self._warn_no_oi(symbol, strategy, md, derivs, until_ms)
+            self._warn_no_oi(symbol, strategy, md, self.deriv_snapshot(symbol, until_ms), until_ms)
         # Multi-venue deltas over the evaluate() window (since the extreme, at most the last hour): Binance's candles
         # alone called a move "against" while Bybit / OKX bought more than Binance sold
         from flow import BUY, FUTURES_VENUES, SELL
@@ -2627,6 +2672,7 @@ class DataFetcher:
         out = confirm.evaluate(strategy, direction, list(md.minute_klines), spot, oi, since_ms, until_ms,
                                extreme_ms, orderflow, flow_usd=flow_usd, spot_usd=spot_usd)
         # the window the readings were taken over (journaled: a REST check can recompute them exactly)
+        out['_oi_provenance'] = oi_reading
         out['_window'] = [int(since_ms), int(until_ms), int(extreme_ms) if extreme_ms is not None else None]
         # the classic indicator panel on 15m and 1h (journaled, not a vote: research/indicator_confirms.md decides
         # which of them confirm an entry)

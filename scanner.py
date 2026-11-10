@@ -2017,6 +2017,15 @@ class Scanner:
                            'cpu_pct': cpu, 'rss_mb': rss,
                            'history_ready': sum(self.fetcher.history_status(s)['ready'] for s in self.market_data),
                            'history_total': len(self.market_data),
+                           'oi_polling': {
+                               'scheduled': len(getattr(self.fetcher, 'oi_poll_status', {})),
+                               'successful': sum(v.get('last_success') is not None
+                                                 for v in getattr(self.fetcher, 'oi_poll_status', {}).values()),
+                               'stale': sum(v.get('last_success') is not None and time.time()-v['last_success'] > 180
+                                            for v in getattr(self.fetcher, 'oi_poll_status', {}).values()),
+                               'errors': {key: v.get('error') for key, v in
+                                          getattr(self.fetcher, 'oi_poll_status', {}).items() if v.get('error')},
+                           },
                            'gc': gc_line, 'errors': failed}
             await self._minute_hole_pass()
             logger.info(f"Health: tier0 {self.last_tier0_sec:.2f}s, scan {self.last_scan_sec:.2f}s "
