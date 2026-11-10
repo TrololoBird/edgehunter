@@ -217,6 +217,10 @@ class VenueStream:
                     task.exception()
         self._tasks.clear()
 
+    @property
+    def expects_data(self) -> bool:
+        return bool(self._dynamic_wanted or any(self._conn_subs.values()))
+
     def supports_unsubscribe(self) -> bool:
         return type(self).unsubscribe_messages is not VenueStream.unsubscribe_messages
 

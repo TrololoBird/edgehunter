@@ -1670,7 +1670,7 @@ class Briefing:
 
     def check_health(self):
         status = self.sc.fetcher.venue_status()
-        down = [v for v, st in status.items() if not st.get('connected', 1)]
+        down = [v for v, st in status.items() if st.get('expected', True) and not st.get('connected', 1)]
         if down:
             self._post(f"🛠 Бот: нет потока {', '.join(down)}", key='health|down|' + ','.join(sorted(down)), every_sec=3600, topic='service')
         failed = errors.alert_text()      # its own accumulator: the Health line drains health_text() every minute

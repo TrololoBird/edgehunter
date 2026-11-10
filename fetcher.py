@@ -2960,7 +2960,8 @@ class DataFetcher:
     def venue_status(self) -> Dict[str, Dict]:
         status = self.flow.venue_status()
         for venue, stream in self.venue_streams.items():
-            status.setdefault(venue, {}).update(connected=stream.connected, bytes=stream.bytes)
+            status.setdefault(venue, {}).update(connected=stream.connected, bytes=stream.bytes,
+                                                expected=stream.expects_data)
         binance = list(self._binance_streams) + self._depth_streams
         # eng-132: Binance's forceOrder stream pushes at most ONE liquidation per symbol per 1000 ms (the snapshot of the
         # latest; Binance's own wording) - its liquidation sums are a lower bound, flagged for the dashboard

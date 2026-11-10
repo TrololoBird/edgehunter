@@ -1988,7 +1988,9 @@ class Scanner:
                 kb = (st.get('bytes', 0) - last_bytes.get(venue, 0)) / 60 / 1024
                 last_bytes[venue] = st.get('bytes', 0)
                 rate = f"{venue} {(count - last_counts.get(venue, 0)) / 60:.0f}/s {kb:.0f}KB/s"
-                if not st.get('connected', 1):
+                if not st.get('expected', True):
+                    rate += " IDLE"
+                elif not st.get('connected', 1):
                     rate += " DOWN"
                 if lag > 1.5:
                     rate += f" lag {lag:.1f}s"
