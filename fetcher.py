@@ -68,7 +68,7 @@ class MarketData:
     minute_klines: deque = field(default_factory=lambda: deque(maxlen=600))
     # Open time of the newest FINAL futures 1m candle (kline x=true): the last deque entry may still be running
     minute_closed_until: int = 0
-    unfinalized_minutes: set = field(default_factory=set)
+    unfinalized_minutes: set = field(default_factory=set)  # partial or skipped futures closes
     # audit C03: (open time, event time ms) of the latest futures 1m kline update - its price is as fresh as the event,
     # not as the candle's schedule
     kline_event: tuple = (0, 0.0)
@@ -225,19 +225,29 @@ class MarketData:
         merged = {r[0]: r for r in closed}
         partial = self.unfinalized_minutes if market == 'futures' else set()
         merged.update({c[0]: c for c in target if c[0] not in partial or c[0] not in merged})
-        partial.difference_update(r[0] for r in closed)
         candles = sorted(merged.values(), key=lambda c: c[0])[-target.maxlen:]
         target.clear()
         target.extend(candles)
         if market == 'futures':
-            partial.intersection_update(c[0] for c in candles)
-            self.minute_closed_until = max(self.minute_closed_until, closed[-1][0])
+            self._advance_minute_close(max(r[0] for r in closed))
+            partial.difference_update(r[0] for r in closed)
             samples = {ts: (ts, price, qv) for ts, price, qv in self.ticker_samples}
             for c in closed[-10:]:
                 samples.setdefault(c[0] + 59_999, (c[0] + 59_999, c[4], self.quote_volume_24h))
             ordered = sorted(samples.values())[-self.ticker_samples.maxlen:]
             self.ticker_samples.clear()
             self.ticker_samples.extend(ordered)
+
+    def _advance_minute_close(self, ts: int):
+        previous = self.minute_closed_until
+        if ts > previous:
+            oldest = ts - (self.minute_klines.maxlen - 1) * 60_000
+            if self.unfinalized_minutes:
+                self.unfinalized_minutes.difference_update(t for t in tuple(self.unfinalized_minutes) if t < oldest)
+            if previous and ts-previous > 60_000:
+                self.unfinalized_minutes.update(range(max(oldest, previous+60_000), ts, 60_000))
+            self.minute_closed_until = ts
+        self.unfinalized_minutes.discard(ts)
 
     def final_futures_minutes(self):
         return [c for c in self.minute_klines
@@ -270,22 +280,19 @@ class MarketData:
             if target and target[-1][0] == candle[0]:
                 target[-1] = candle
             elif not target or candle[0] > target[-1][0]:
-                if market == 'futures' and len(target) == target.maxlen:
-                    self.unfinalized_minutes.discard(target[0][0])
                 target.append(candle)
             elif market == 'futures' and k.get('x') and candle[0] in self.unfinalized_minutes:
-                for i in range(len(target)-1, -1, -1):
-                    if target[i][0] == candle[0]:
-                        target[i] = candle
-                        break
+                merged = {c[0]: c for c in target}
+                merged[candle[0]] = candle
+                target.clear()
+                target.extend(merged[t] for t in sorted(merged)[-target.maxlen:])
             if market == 'futures' and target[-1][0] == candle[0]:
                 self.kline_event = (candle[0], float(event_ms or time.time() * 1000))
                 if not k.get('x'):
                     self.unfinalized_minutes.add(candle[0])
             if k.get('x'):
                 if market == 'futures':
-                    self.minute_closed_until = max(self.minute_closed_until, candle[0])
-                    self.unfinalized_minutes.discard(candle[0])
+                    self._advance_minute_close(candle[0])
                 self._add_closed_minute(market, candle, float(k.get('v') or 0.0))
             return
 
