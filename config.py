@@ -34,25 +34,13 @@ class ExchangeConfig:
     quote_currency: str = "USDT"
     # Universe selection is an operational data-availability filter.  It is
     # not a claim that the resulting set represents the whole market.
-    max_pairs: int = 70           # pinned + the strategies' pools (was 150: the laptop's RAM / CPU / link)
+    max_pairs: int = 70           # maximum market-data universe size, bounded by available resources
     min_24h_quote_volume_usd: float = 10_000_000
     require_spot: bool = True
     min_futures_venues: int = 2          # of Bybit, OKX, Bitget, Hyperliquid
     min_listing_days: int = 9
-    # Legacy small-cap strategy fields are retained only for schema
-    # compatibility and are inactive while the source-gated registry is empty.
-    smallcap_min_volume_usd: float = 1_000_000
-    smallcap_max: int = 60
-    smallcap_max_spread: float = 0.0
-    smallcap_strategies: tuple = ('oi_build',)
-    smallcap_risk_mult: float = 1.0       # eng-112: no source for halving - removed
-    # eng-100: the market regime is BTC's 7-day return over its closed daily candles (time-series momentum is strongest
-    # at the daily / weekly horizon in crypto - Liu & Tsyvinski, RFS 2021; altcoins carry beta > 1 to BTC): a trade
-    # against the regime risks regime_against_mult of the usual risk. Replaces the 'btc_bias' / 'against_btc' vetoes.
-    # The TradFi contracts (gold, silver, oil) are not BTC's market: exempt
+    # BTC's closed-candle 7-day return is retained as market context for entry-risk checks.
     regime_days: int = 7
-    regime_against_mult: float = 1.0      # eng-112: the sources size by volatility (Moskowitz-Ooi-Pedersen), not x0.5 against BTC - removed
-    regime_exempt_bases: tuple = ('XAU', 'XAG', 'XPT', 'XPD', 'CL', 'BZ', 'COPPER')
     # eng-126: 0 = off - the spread is inside the measured book slippage (levels.BOOK_SLIP), priced into every R:R;
     # the 10 / 30 bp caps had no source
     max_spread: float = 0.0
@@ -87,90 +75,20 @@ class TimeframeConfig:
 @dataclass(frozen=True)
 class MetricsConfig:
     rvol_window: int = 50
-    rvol_anomaly_threshold: float = 4.0
-    # Bollinger's squeeze: BandWidth at its lowest of ~6 months = 125 bars of the chart's timeframe (was 50, no source)
     bbw_squeeze_lookback: int = 125
-    squeeze_recent: int = 12          # Bollinger method I: the squeeze within the last 12 15m candles (3h)
-    # Squeeze = Bollinger width at most this multiple of its bbw_squeeze_lookback minimum
     bbw_squeeze_tolerance: float = 1.05
+    squeeze_recent: int = 12
     oi_change_window: int = 12
-    # Short OI window (15m candles) for the price/OI matrix checks in phases D and E: 4 = 1h
     oi_short_window: int = 4
-    # Funding normalized to an 8h-equivalent rate (0.001 = 0.1%); Binance's neutral rate is +0.01% per 8h.
-    # Extreme funding: from +0.1% (longs) / below -0.05% (shorts). Crowded = orderflow.crowded_funding_* (one place).
-    # Ours: the neutral is Binance's +0.01%; the extremes are not symmetric around it (+0.09 / -0.06) - no source
-    funding_extreme_positive: float = 0.001
-    funding_extreme_negative: float = -0.0005
-    # Phase D: candle taker delta / candle quote volume below this (-0.2 = taker sells >= 60% of the candle)
-    dump_delta_ratio: float = -0.2
-    # Phase A: the price_flat_window range (max high - min low) within this many ATRs counts as a tight range, and
-    # net taker SELLING of at least this share of its volume (0.1 = sellers took 55%) that fails to push price out
-    # of it counts as sells absorbed by resting bids
-    flat_range_atr: float = 3.0
-    accumulation_flow_min: float = 0.1
-    # Phase C: net taker flow over cvd_divergence_lookback at the new high must be below this (-0.05 = buyers <= 47.5%)
-    distribution_flow_max: float = -0.05
-    # Phase B (Wyckoff spring): the prior spring_lookback candles must form a trading range no wider than this many
-    # ATRs, and the sweep below its low must be shallow (at most spring_max_depth_atr ATRs) before closing back inside
-    spring_range_atr: float = 6.0
-    # The 15m "B spring / C distribution" scores (5-hour windows, C without a range): off, replaced by the 1h Wyckoff
-    # range events (strategies/wyckoff_range.py)
-    legacy_wyckoff_bc: bool = False
-    spring_max_depth_atr: float = 1.0
-    # ... and it must be sideways: the net close-to-close move over the lookback at most this share of its high-low
-    # span (a 6-ATR channel down also fits "range <= 6 ATR"; live, springs scored in such declines went the signal's
-    # way within 15m only 27% of the time)
-    spring_max_drift: float = 0.5
-    # Phase E: OI change over oi_short_window below this = forced long liquidation, after a decline over
-    # price_flat_window of at least capitulation_min_drop, confirmed by buyers >= 55% of the candle
-    capitulation_oi_drop: float = -0.02
-    capitulation_min_drop: float = 0.03
-    # ... measured in the coin's own volatility once known: the decline over price_flat_window >= this many standard
-    # deviations of 15m returns x sqrt(window), the OI drop over oi_short_window >= this many OI standard deviations
-    capitulation_drop_z: float = 3.0
-    capitulation_oi_z: float = 2.0
-    capitulation_drop_floor: float = 0.01
-    capitulation_oi_floor: float = 0.005
-    capitulation_confirm_flow: float = 0.1
-    # Phase D: OI must grow at least this much over oi_short_window (new shorts, not noise)
-    dump_oi_min: float = 0.005
-    trend_oi_z: float = 1.5
-    trend_oi_floor: float = 0.003
-    # Phase F (markup breakout, the mirror of D): candle delta ratio above this (+0.2 = taker buys >= 60%), OI up at
-    # least dump_oi_min over oi_short_window, funding below funding_extreme_positive (longs not crowded yet)
-    markup_delta_ratio: float = 0.2
     cvd_divergence_lookback: int = 20
     price_flat_window: int = 10
     local_high_window: int = 50
     spring_lookback: int = 20
-    # Spot vs perp flow over this many 15m candles (4 = 1h)
     spot_perp_window: int = 4
 
 
 @dataclass(frozen=True)
 class ScoringConfig:
-    # The former A-F phase scorer mixed price/OI heuristics with Wyckoff names
-    # and was never source-verified. Keep raw features available for analysis,
-    # but do not emit phase classifications until a reviewed v2 contract exists.
-    phase_scoring_enabled: bool = False
-    accumulation_weight: int = 1
-    cvd_rising_weight: int = 2
-    oi_rising_flat_price_weight: int = 1
-    # 3 = a fully met spring reaches alert_threshold on its own
-    spring_weight: int = 3
-    distribution_divergence_weight: int = 2
-    funding_extreme_weight: int = 1
-    dump_oi_rising_weight: int = 3
-    distribution_crowded_weight: int = 1
-    dump_cvd_drop_weight: int = 2
-    capitulation_rvol_weight: int = 2
-    capitulation_funding_weight: int = 1
-    capitulation_delta_flip_weight: int = 2
-    # +1 to C / E when spot and perp flow confirm the reversal read (spot-led selling at a high, spot absorbing a flush)
-    spot_perp_confirm_weight: int = 1
-    # +1 to E when long liquidations spiked (forced selling, the capitulation itself)
-    liquidation_weight: int = 1
-    alert_threshold: int = 3
     micro_burst_rvol: float = 1.5
     # Hot symbols (order book) also include structured setups: Score >= tier2_min_score AND RVOL_1m > micro_burst_rvol
     tier2_min_score: int = 3
@@ -187,8 +105,7 @@ class Tier0Config:
     # (std of 15m changes over ~24h / sqrt(3)); 2% in 5m is noise for a memecoin and an event for BTC
     oi_change_5m_threshold: float = 0.008
     price_change_5m_threshold: float = 0.0   # eng-123: the 1% floor was ours - the measured z >= 6 alone
-    # measured on the live journal (research/tier0_thresholds.md): an effect beyond the coin's usual 4h move only from
-    # |z| >= 6 (was 4)
+    # Conservative anomaly threshold; this is not a calibrated trading threshold.
     price_z_threshold: float = 6.0
     oi_z_threshold: float = 6.0
     # the rules that flag an anomaly (the rest are journaled features): rvol / whales / venue measured x1.0
@@ -263,7 +180,7 @@ class LiquidationConfig:
     # A liquidation cascade: liquidations over window_sec >= this share of the coin's average minute volume
     # and at least cascade_min_usd
     cascade_avg_minute_share: float = 1.0
-    # $10-200k in 5 minutes measured x0.90 (nothing), >= $200k x1.20 (research/tier0_thresholds.md; was $50k)
+    # Minimum observed USD volume required before the liquidation-cascade flag can fire.
     cascade_min_usd: float = 200_000
 
 
@@ -354,55 +271,6 @@ class OrderflowConfig:
     # eng-58: 0 (was 1) - one positive of five ~50/50 readings passes ~95% of entries: a filter in name only, set from
     # one bucket (0 of 4: -0.44R on 67 entries). Confirmations stay journaled; vetoes_table / features_table judge them
     min_confirmations: int = 0
-
-
-@dataclass(frozen=True)
-class MLConfig:
-    """Legacy compatibility switches; v2 live runtime has no admitted ML inference path."""
-    # Anomalies: fit on the last anomaly_window_sec of universe feature vectors sampled every
-    # anomaly_sample_every_sec, refit hourly; a coin is anomalous when its vector is among the anomaly_quantile
-    # most unusual of the training window. Until the first fit (and with anomaly_enabled=false) the rules decide.
-    anomaly_enabled: bool = False
-    # The classic rules (RVOL at time of day, z-scores, OI, whales, liquidations, one venue) decide anomalies; the
-    # IsolationForest is only journaled: no evidence it beats rules / robust z on 9 interpretable features
-    # (ADBench: no universally best detector), and live its "most unusual" events moved no more than the rules'
-    anomaly_decides: bool = False
-    anomaly_quantile: float = 0.001
-    anomaly_window_sec: int = 3 * 3600
-    anomaly_sample_every_sec: int = 30
-    anomaly_fit_every_sec: int = 3600
-    # ~15 min of samples with the ~100-coin universe (IsolationForest draws 256 per tree)
-    anomaly_min_samples: int = 3000
-    # Vectors of the first minutes are not sampled for training: 5m windows and OI changes are still filling up
-    anomaly_skip_first_sec: int = 360
-    # Regimes: Gaussian mixture on market-wide features of closed 15m candles (history persisted, ~31 days)
-    regime_enabled: bool = False
-    # the MOST clusters tried: the number is chosen by BIC over 2 .. this (eng-57; was a fixed 4)
-    regime_clusters: int = 6
-    # ~7 months of 15m candles: the pretrained months (pretrain.py) plus the live ones
-    regime_history: int = 20_000
-    regime_min_history: int = 60
-    regime_refit_sec: int = 86_400
-    # Keep regime performance as telemetry only. A negative regime sample must never switch a playbook off on the
-    # demo account; it is still journaled with vetoed='regime' for later analysis.
-    regime_veto: bool = False
-    regime_veto_min_n: int = 30
-    # False discovery rate of the journal's automatic rules (regime mutes, promoted confirmations): Benjamini-
-    # Hochberg over all the groups tested at once
-    rule_fdr: float = 0.05           # eng-125: Benjamini & Hochberg (1995) use q = 0.05; 0.10 had no source
-    # P(edge): shown on cards once trained on this many labelled rows; shadow mode (never filters)
-    success_enabled: bool = False
-    success_min_trained: int = 300
-    # eng-174 P(trade): the same online model on the ENTRY row's features (frozen at the entry), label = the trade's
-    # own result after costs (card_r_low > 0), learned only once the card has closed. Shadow mode (never filters).
-    # ~40 closed trades a day: an ADWIN drift is acted on only after trade_drift_min_rows trades since the last reset,
-    # and the reset refits on the last trade_refit_rows trades instead of starting empty (no archive prior for trades)
-    trade_enabled: bool = False
-    trade_min_trained: int = 150
-    trade_drift_min_rows: int = 100
-    trade_refit_rows: int = 200
-    # the warm start replays closed trades of this many days (all logic versions: one version lives a day or two)
-    trade_history_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -542,7 +410,7 @@ class ZonesConfig:
     with cards. The weights are hypotheses; the journal stores which sources each target came from.
     """
     refresh_sec: int = 900
-    # 1h candles / 1h OI history per card coin (limit 99 weighs 1; openInterestHist has its own 1000/5min limit)
+    # 1h candles / 15m OI snapshots per card coin; the level map selects one OI snapshot per hour.
     htf_refresh_sec: int = 3600
     htf_candles: int = 99
     # Swing points: a high/low with this many lower highs / higher lows on each side
@@ -559,6 +427,7 @@ class ZonesConfig:
     liq_leverages: tuple = (10, 25, 50, 100)
     liq_leverage_weights: tuple = (0.3, 0.35, 0.25, 0.1)
     liq_maintenance: float = 0.005
+    liq_est_enabled: bool = False       # modelled clusters stay off until symbol-specific inputs are validated
     # Clusters are summed in buckets of this share of price (at least ATR/2); a cluster is a level when it holds at
     # least liq_min_oi_share of the coin's current OI, the largest liq_max_per_side per side
     liq_bucket: float = 0.004
@@ -568,29 +437,17 @@ class ZonesConfig:
     liq_observed_min_usd: float = 250_000
     # Levels closer than this many ATR merge into one zone
     merge_atr: float = 0.3
-    # eng-74: a merged zone is at most this many ATR (the merge's ATR, 15m for the maps) wide, and a single level wider
-    # than that (a big daily candle's order block / breaker: BTC's 83 786-90 320) is a zone of its own that absorbs
-    # nothing - chaining through it made one zone of 86.5-93k and the briefing's trim then deleted it. A hypothesis
-    # (no classic source gives a number; Murphy: zones, not prices) - to be measured like research_level_weights.py
-    max_merge_atr: float = 6.0
-    # Source weights; a zone's strength is the sum of its sources
-    # liq_est 0.5 (was 1.5): the estimated liquidation model is unproven (forward test 2026-10-01: x1.37 the
-    # liquidations of jittered placebo levels over 14h, within noise) - it may label a zone, not make one strong
-    # eng-57 (research/level_weights.md, 60 coins x 12 months, placebo levels 0.3-1.5% away): swings 15m / 1h, equal
-    # highs / lows, previous day high / low and round numbers all hold price LESS often than a random price nearby
-    # (odds ratio 0.78-0.87, both halves) and alike - so they weigh the same, 1.0 (were 1.0 / 1.5 / 2.0 / 2.0 / 1.0,
-    # set by hand). Extended: FVG 15m / 1h (0.83 / 0.90), order blocks 1h (0.94) and breakers 1h (0.83) hold worse
-    # than random too, the day's volume profile POC / VA / HVN / LVN exactly like random (0.98-1.02) -> all 1.0 (were
-    # 0.5-1.5). ob_15m / breaker_15m set to 1.0 with them. Still unmeasured hand-set values: the 4h / daily / weekly
-    # ICT zones, vwap, fib, range, book, wall, liquidations, opens, htf, swing_1d, bpr.
+    # A merged local zone is limited in both volatility and price terms. Wide individual sources remain separate.
+    max_merge_atr: float = 2.0
+    max_merge_pct: float = 0.02
+    # Descriptive display weights only. They are not calibrated probabilities or evidence that a level will hold.
     weights: tuple = (('swing_1h', 1.0), ('flip_1h', 1.0), ('swing_15m', 1.0), ('equal', 1.0), ('pdhl', 1.0), ('poc', 1.0),
                       ('va', 1.0), ('hvn', 1.0), ('liq_est', 0.5), ('liq_hit', 1.0), ('wall', 1.0),
                       ('vwap', 1.0), ('fib', 0.5), ('range', 1.5), ('liq_hl', 2.0), ('book', 1.0), ('round', 1.0),
                       ('swing_1d', 2.5), ('htf', 2.5), ('lvn', 1.0),
-                      # eng-70: weekly swings, the previous month's / 52-week extremes (unmeasured, as swing_1d)
+                      # Higher-timeframe reference levels; weights are presentation heuristics.
                       ('swing_1w', 3.0), ('pmhl', 2.5), ('year', 3.0),
-                      # ICT zones: 15m / 1h measured (no hold beyond random, weight 1); the 4h / daily / weekly
-                      # scaling is an UNMEASURED hypothesis (research/level_weights.md covers 15m / 1h only)
+                      # Multi-timeframe geometric zones; weights are presentation heuristics.
                       ('fvg_15m', 1.0), ('fvg_1h', 1.0), ('fvg_4h', 1.5), ('fvg_1d', 2.5),
                       ('ob_15m', 1.0), ('ob_1h', 1.0), ('ob_4h', 2.0), ('ob_1d', 3.0),
                       ('breaker_15m', 1.0), ('breaker_1h', 1.0), ('breaker_4h', 2.0), ('breaker_1d', 3.0),
@@ -628,293 +485,35 @@ class PositioningConfig:
 
 
 @dataclass(frozen=True)
-class PoolsConfig:
-    """Legacy pool-selection settings; disabled until a PIT contract exists."""
-    # Disabled until the v2 universe and the source-backed strategy set have
-    # independent, point-in-time selection data.
-    enabled: bool = False
-    # every universe coin (70) minus the ones a strategy's journal proved losing: the per-method top-20 (eng-29) was a
-    # guess, and it vetoed the setups of the coins that moved (live 2026-10-01: MEGA's M-top, JASMY's breakout and
-    # sweep 'not_in_pool'); on the archive only the EXCLUSION of the worst coins helped, picking the 'best' did not
-    size: int = 999
-    refresh_sec: int = 3600
-    lookback_days: int = 90
-    # eng-59: a coin is excluded once its entries are PROVEN negative over >= min_blocks 4h blocks (block bootstrap
-    # + Benjamini-Hochberg at CONFIG.ml.rule_fdr, journal.proven_negative); was mean <= -0.3R over 8 entries
-    min_blocks: int = 8
-    # (strategy, classes 'major,large,mid,small' or 'all', sectors to exclude (sectors.py names), min ATR(1h) in %)
-    # (+ the order the rest is picked in: 'volume' / 'volatility' / 'alts', see pools.Pools.rebuild). The pinned coins
-    # (CONFIG.exchange.pinned_bases) are in every pool on top of `size`. A hypothesis per method, not a measurement:
-    # the journal's per-coin exclusion still applies to the rest.
-    # eng-48, by the methods' sources: Connors' mean reversion was built on liquid indices / large caps (major,
-    # large); Crabel's ORB and Dalton's profile need a session with real volume (up to mid); pumps are a small-cap
-    # event (mid, small); the Turtles diversified over everything; the rest name no asset class
-    # eng-58: ICT's models (sweep / Silver Bullet, continuation, PO3) on liquid coins only - in crypto they are applied
-    # to BTC / ETH and liquid majors; thin books turn every wick into a 'raid'
-    # No legacy pool rules are active in v2. A source-backed strategy adds its
-    # own rule only after the source manifest review.
-    rules: tuple = ()
-
-
-@dataclass(frozen=True)
 class StrategiesConfig:
-    """Quarantined legacy strategy settings.
-
-    The v2 registry is empty until a primary-source rule contract and causal
-    tests are reviewed.  These fields cannot enable a legacy implementation.
-    """
+    """Small set of compatibility settings still read by persisted-card management."""
+    # Admission stays closed. New playbooks are not enabled through TOML alone.
     enabled: tuple = ()
-    # BULL E buys the selling climax: Wyckoff reads the climax as the START of a trading range and buys later (the
-    # spring's test: wyckoff_range); journaled, no card
-    # BULL A (squeeze + tight range + OI) buys a squeeze BEFORE it breaks: Bollinger waits for the break (the direction
-    # is unknown, a head fake comes first) and it is no Wyckoff phase - journaled, no card (eng-30, classic rule)
-    # eng-55 PUMP TOP: a short against the pump at its first turn. The archive result is displayed on the card and
-    # remains available for the demo journal; it is not an enable/disable switch.
-    # eng-83 ORB UP / DOWN: Crabel's ORB lost net of costs on 14 months of Binance 15m / 5m (research/exit_bt):
-    # the bot's daily-open variant -0.07R on 9.4k holdout trades (43 coins), no exit rule fixed it (breakeven,
-    # chandelier 3/6 ATR, 2R target, partials, 8h); session opens (Asia / London / NY, 15-120m ranges, Stretch or wide
-    # 0.5-1 daily ATR stops) negative after 0.20% too; the only gross edge (majors, London / NY) is 0.05-0.1% a trade,
-    # below the costs: journaled, no card
-    # OI BUILD and PUMP START stay active so their live data and outcomes are measured on the demo account. Historical
-    # losses are retained as card/journal metadata and do not change eligibility.
-    # eng-101, shadow mode: filters / detector confirmations with no proven effect on either journal (server
-    # 11-14.10, laptop 30.09-11.10) no longer block - the entry is taken and journaled with shadow_veto = the
-    # reasons that WOULD have vetoed it, so card_r of shadowed vs clean entries measures each rule on live trades.
-    # Kept blocking: crowded, same_leg, low_rr, macro_event, event_risk, perp_led, killzone / session, disabled.
-    # eng-156: 'against_bias' blocks again (SWEEP / SILVER BULLET against the weekly / daily bias, live eng-148..155:
-    # 6 sweep entries, 1 win, -5.5R; Silver Bullet 3, -1.8R; ICT's top-down rule); 'against_trend' (1h) stays shadow
-    # eng-165: 'not_in_pool' BLOCKS (owner, live: entries tagged with it -0.20R a trade vs +0.01R without, 50 / 64
-    # entries, 8h replay). Bug fixed here: an inline comment added in eng-159 commented out the rest of this line, so
-    # 'not_in_pool' / 'h4_against' / 'regime_flat' had silently been blocking since 2026-10-24 19:10.
-    # eng-168 (owner, 25.10): 'not_in_pool' back in shadow - -0.20R vs +0.01R is inside the noise; the clean eng-168
-    # sample needs the full entry flow
     shadow_vetoes: tuple = ()
-    # Archive branches with measured zero/negative crypto expectancy.  They remain in the registry and journal so
-    # historical rows stay queryable, but the live card router marks new candidates ``disabled`` before execution.
     disabled_setups: tuple = ()
-    # Raschke's Holy Grail: the EMA20 pullback only when ADX(14) > this (the source's rule; no map level in the zone)
-    holy_grail_adx: float = 30.0
-    # Lost net of costs on the archive card replay (research-findings skill: cards_6m / phases_6m / cards_fixed_12m):
-    # a warning on the card, not a filter
-    # (SWEEP / BREAKOUT were rewritten to their sources in eng-16: the archive has not replayed the new logic; the
-    # phase setups except IMPULSE UP no longer exist since eng-35 / eng-127 - their names are kept for old cards)
     archive_negative: tuple = ()
-    # 1h candles of every coin (fetcher._hourly_candles_loop): ~8 days for the weekly / daily / session pools
-    h1_candles: int = 200
-    h1_refresh_sec: int = 3600
-    # Events of a closed 15m candle (sweeps, breakouts) fire while it is the coin's latest candle: after a feed gap its
-    # REST replacement arrives minutes late (live, a 3-minute limit lost every event of a disturbed close); each event
-    # fires once, the fired ones are kept in scanner_state.json across restarts, and the entry is priced now (R:R)
-    close_event_max_age_sec: int = 900
-    # Elder's tide (trend / momentum pullbacks): vetoed 'against_tide' when BTC moved at least this much against the
-    # trade over the last hour, or the coin's 1h trend points the other way
-    tide_btc_against: float = 0.005
-    # The coin's own trend (1h): close vs EMA(trend_ema) and the EMA's slope over trend_slope_bars bars
+
+    # Shared market context and historical position lifecycle settings.
     trend_ema: int = 20
     trend_slope_bars: int = 4
-    # The coin's weekly trend (context only, journaled as trend_w / breadth_w): distance of the price from the EMA of
-    # the last trend_w_ema CLOSED weekly closes in standard deviations of the weekly log returns over the same weeks.
-    # Tested 2026-09-27 on 120 coins' full daily history: the weekly EMA is no level of its own (touches / crosses
-    # behave like parallel lines EMA x 0.8..1.2), the trend a touch happens in is what differs
     trend_w_ema: int = 20
-    # Stop floor = levels.min_stop_atr x max(ATR14, ATR of the last recent_atr_candles 15m candles): ATR14 lags a
-    # waking market (live: the last hour's ATR was 26% above ATR14 when the stops were hit)
-    recent_atr_candles: int = 14     # eng-121: = Wilder's ATR14 (the 4-candle 'recent ATR' was ours)
-    # Liquidity sweep (ICT / SMC: pools of the higher timeframes, swept by a 15m candle, entry on 5m). Pools: intact
-    # 1h swings of the last sweep_swing_hours, equal highs / lows, previous day / week high-low, the day's high-low
-    # and the last completed sessions (UTC hours), each at least sweep_pool_min_age_sec old and not traded through
-    # since it formed. The sweep: a closed 15m candle pierces a pool by sweep_min_depth_atr-sweep_max_depth_atr and
-    # closes back beyond it on >= sweep_min_rvol x the average 15m volume. Against the coin's 1h trend it is vetoed
-    # ('against_trend'): live, sweeps of highs in a rising market lost -0.35R a trade, sweeps of lows +0.36R
-    sweep_swing_hours: int = 100_000  # eng-121: every intact swing of the 1h history (a pool lives until traded through; 72h was ours)
-    sweep_pool_min_age_sec: int = 0          # eng-108: removed (invented 1h); the pool only has to exist before the sweep
-    # round numbers as the swept pool: 39 of 77 sweep INVALIDs (eng-125..128) were 'beyond the extreme at round N'; the
-    # round-number study found clustering at round prices but no reliable return after them (Urquhart 2017, Economics
-    # Letters 159) - rounds stay on the level map (targets / stops), not as the pool a sweep reverses from
-    sweep_round_pools: bool = False
-    # Bulkowski's measure rule for the cup with handle: the share of the right-lip-to-valley depth added to the breakout
-    # (his 'percentage meeting price target', bullish cups in a bull market: 61% of 913, thepatternsite.com/cup.html)
-    cup_target_share: float = 0.61
-    sweep_min_depth_atr: float = 0.1
-    sweep_max_depth_atr: float = 1.0
-    sweep_min_rvol: float = 0.0              # eng-108: removed (invented; the sources' sweep has no volume rule) - journaled
-    # the exchanges' local hours, daylight saving included (forex session tables; eng-57: were fixed UTC 0-8 / 7-16 / 13-21)
+    recent_atr_candles: int = 14
+    # Keep the complete available hourly structure history for sweep context.
+    sweep_swing_hours: int = 100_000
     sweep_sessions: tuple = (('Asia', 'Asia/Tokyo', 9, 18), ('London', 'Europe/London', 8, 17),
                              ('New York', 'America/New_York', 8, 17))
-    sweep_ttl: tuple = (2 * 3600, 2 * 3600, 8 * 3600)
-    # Absorption at a level (order flow: the level is the setup, absorption the confirmation): a closed 1m candle with
-    # taker delta >= the hour's orderflow.absorption_percentile against the level, volume >= absorption_min_rvol x the
-    # average minute and a range <= orderflow.absorption_max_move_atr, its extreme within absorption_level_atr of a
-    # higher-timeframe pool, a map zone of strength >= absorption_min_strength or a book liquidity band, after a move of
-    # >= absorption_min_move_atr into it over the last hour (room to revert). Entry: a 5m structure shift
-    absorption_min_rvol: float = 3.0
-    absorption_level_atr: float = 0.3
-    absorption_min_strength: float = 2.0
-    absorption_min_move_atr: float = 1.5
-    # Liquidation exhaustion (cascades overshoot mechanically; revert once the forced flow stops): a cascade
-    # (liquidations.cascade_*) of longs on a drop / shorts on a rally; the leg runs from the extreme of the
-    # exhaustion_pre_minutes before it to the cascade's extreme (following price until the entry), >= 3 ATR (a
-    # reversal's first target 0.382 of the leg must pay 1R over the >= 1 ATR stop); entry: a 5m structure shift
-    exhaustion_pre_minutes: int = 30
-    exhaustion_min_leg_atr: float = 0.0          # eng-57: derived, levels.min_leg_atr() (was 3.0)
-    exhaustion_ttl: tuple = (60 * 60, 60 * 60, 6 * 3600)
-    # Breakout with initiative (60-70% of crypto breakouts fail: confirm by the close, volume and acceptance): the range
-    # of the breakout_range_candles 15m candles before the breakout candle, breakout_min_width_atr-breakout_max_width_atr
-    # wide; the breakout candle closes beyond it on >= breakout_min_rvol x the range's average volume with taker flow
-    # on its side, and the next 15m candle closes beyond it too (acceptance) -> entry at that close; stop at the range
-    # middle (>= the stop floor), INVALID back inside past the middle; targets: map, then measured moves in units of
-    # max(range height, breakout_min_move_atr)
-    breakout_range_candles: int = 8
-    breakout_min_width_atr: float = 0.8
-    breakout_max_width_atr: float = 3.0
-    breakout_min_rvol: float = 1.5
-    breakout_ttl: tuple = (3600, 3600, 90 * 86400)   # Turtles: entered at once, out on the trailing channel
-    # ---- crypto_maniac's systems (github.com/roman-boop; strategies/maniac.py): his parameters as he ships them.
-    # Longer histories they need: 15m / 1h candles of every coin (fetcher._hourly_candles_loop, limit 499 = weight 2)
-    long_history_candles: int = 499
-    # eng-127: supply / demand by Seiden / OTA's odds enhancers (strategies/maniac.sd_zone_events), no thresholds
-    sd_ttl: tuple = (7 * 86400, 86400, 3 * 86400)   # 4h zones (Seiden: 4h or higher) live a week
-    # classic methods (strategies/classic.py): entered at the signal's close; the trade lives a session
-    classic_ttl: tuple = (3600, 3600, 12 * 3600)
-    silver_bullet_ttl: tuple = (3600, 3600, 4 * 3600)
-    po3_ttl: tuple = (3 * 3600, 3 * 3600, 12 * 3600)   # eng-58: the London window, the trade into New York
-    # pumps (strategies/pump.py): the start = +15m >= max(min %, z x the coin's 15m volatility) on RVOL, OI and spot
-    # buying at a fresh 24h high; the top = a buying climax after >= pump_top_min_pct within 4h
-    pump_start_min_pct: float = 0.03
-    pump_start_z: float = 4.0
-    pump_start_rvol: float = 5.0
-    pump_top_min_pct: float = 0.10
-    pump_ttl: tuple = (3600, 3600, 12 * 3600)
-    cup_ttl: tuple = (86400, 86400, 60 * 86400)     # eng-58: daily bases; O'Neil holds breakouts for weeks
-    # daily RSI(2): out at the SMA5 (Connors); eng-58: no 10-day exit (no source found for it) - a 60-day safety cap
-    connors_ttl: tuple = (3600, 3600, 60 * 86400)
-    # Time exits (eng-47; Strategy.time_exit): a trade that has not reached TP1 within time_stop_bars bars of its
-    # structure timeframe failed to work (Kaufman / Le Beau's time stop: 15m 6h, 1h 24h, 4h 4 days, at least
-    # time_stop_min_sec); once TP1 traded the rest may run time_after_tp1 x as long. A flat 12h clock closed working
-    # trades on the way to TP2 / TP3 (ALICE, MOVE 2026-10-02) and kept dead ones open for hours.
-    # eng-108 (the owner: no invented numbers): cards and trades end STRUCTURALLY - a waiting card by its invalidation,
-    # TP1 traded before an entry, its session / kill zone end or no plan; a trade by its stop, targets, break-even /
-    # trail and the method's exit. The watch / zone / trade clocks and the time stop below are then unused
     structural_lifetimes: bool = True
-    # eng-111: no source -> off (break-even after +1R; the EMA20 trail after TP1)
-    # eng-155 (the owner, live: 18 trendline shorts at +1..+3R with their stops untouched): break-even + costs after +1R
-    # for every plan again, open cards included (SignalBook._trail)
     be_after_1r: bool = True
-    be_cost: float = 0.0015       # round-trip fee/slippage cushion used when a trap or +1R moves the stop to BE
+    be_cost: float = 0.0015
     ema_trail_after_tp1: bool = False
-    # Prizrak Trade structural contract.  These gates apply only to plans explicitly marked by SignalBook; ordinary
-    # legacy playbooks retain their historical trigger until their replay is migrated.  A break needs two complete
-    # bodies beyond the working-TF level; wicks remain probes and can be retested.
     prizrak_body_confirmations: int = 2
     prizrak_structural_setups: tuple = ('SWEEP HIGH', 'SWEEP LOW', 'SD DEMAND', 'SD SUPPLY', 'PO3 LONG', 'PO3 SHORT',
                                         'SPRING', 'UTAD', 'VA80 LONG', 'VA80 SHORT', 'AUCTION LONG', 'AUCTION SHORT')
     prizrak_trap_be: bool = True
     time_stop_bars: int = 24
-    # eng-51: at most crowd_max OPEN trades in one direction across all strategies (the rest journaled vetoed
-    # 'crowded'). The Turtles allowed 6 units in closely correlated markets (Faith, Original Turtle Rules); alts move
-    # with BTC as one market - 12 Silver Bullet longs on 2026-10-02 were one bet. Turtle units counted by the
-    # Turtles' own 12-unit limit; eng-144: Turtle / Connors cards count here too (one card = one slot).
-    # eng-146: 3 (was 6): alts correlate 0.8-0.9 in falls, so 6 positions at 1R were one ~5.6R bet; 3 caps the
-    # cluster at ~3R per direction (policy, not fitted)
-    # eng-156: 6 again - the Turtles' closely correlated markets limit (Faith, Original Turtle Rules: 4 / 6 / 10 / 12);
-    # 28 trendline shorts were open at once on 2026-10-24, one ~28R bet on the market falling
-    # eng-169f (the owner, again: "the demo has no limits" - eng-148 had set it off, eng-156 put 6 back): no cap; the
-    # cluster is journaled as the 'crowded' / 'crowded_open' tags at crowd_tag
     crowd_max: int = 0
     crowd_tag: int = 6
-    # eng-168h: the cap counts the trades entered in this direction within crowd_window_h (a cluster: the live losers
-    # were 4-6 entries on one candle close - TL TOUCH DOWN 16:00-20:01 24.10, BB W 16.10 08:00). Counting EVERY open
-    # trade let multi-day Turtle / Connors / trendline positions fill all slots: from 24.10 18:20 no entry at all for
-    # 17h (19 shorts and 6 longs open). The open count above crowd_max stays a shadow tag ('crowded_open').
-    crowd_window_h: float = 4.0
-    # eng-128: the data-mined layers (models/profiles.json, profiles_regime.json: research_optimize's filters, stops,
-    # break-even, time stops, the 'regime_off' veto; models/exit_overlays.json: research_overlays' early exits and the
-    # alts_with filter) have no source - fitted on the archive, several negative on their own validation: off
-    optimized_profiles: bool = False
-    time_after_tp1: float = 3.0
-    time_stop_min_sec: int = 4 * 3600
-    # The Turtles' units (strategies/turtle.py): +1 unit every turtle_add_n x N in favour, at most turtle_max_units per
-    # coin and turtle_max_direction_units in one direction overall; a unit is turtle_unit_risk of the account per N
-    # (1%: the 2N stop risks 2%). eng-55: 6 = the Turtles' limit for CLOSELY correlated markets (Faith: 4 per market,
-    # 6 closely / 10 loosely correlated, 12 per direction) - altcoins move with BTC at 0.6-0.9, one cluster
-    turtle_add_n: float = 0.5
-    turtle_max_units: int = 4
-    turtle_max_direction_units: int = 6
-    turtle_unit_risk: float = 0.01
-    # eng-55 Crabel's ORB as his book defines it (Oxfordstrat; Crabel's pattern definitions): stop orders at the day's
-    # open +- the Stretch (the 10-day SMA of min(High - Open, Open - Low) of the daily candles); the first one hit is
-    # the trade, the other its stop; out at the session's (UTC day's) close. Crypto's daily candle opens 00:00 UTC.
-    orb_stretch_days: int = 10
-    # eng-93, the owner (2026-10-12/14: "ORB is a stock strategy - only the majors"; "the majors, gold, silver, oil,
-    # split by sessions"): the session ORB trades only these, each session's open (strategies.classic.ORB_SESSIONS)
-    orb_bases: tuple = ('BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'XAU', 'XAG', 'CL', 'BZ')
-    # Connors' RSI(2) levels (eng-58: 5 / 95, his original rule; 10 / 90 is a later variant)
-    connors_rsi_low: float = 5.0
-    connors_rsi_high: float = 95.0
-    # Connors' SMA5 exit is paired with the explicit 2 daily-ATR catastrophe stop in classic_strategies.py; it is a
-    # real exchange protection order and the position size is based on that distance.
-    # eng-55 dump bounce (research/pumps*.md, positive in every period 2021-2026): a DUMP = close >= dump_min_move
-    # below the 6h high on >= 3x the hour's volume of the week before; short the first 38.2-61.8% bounce on a 1h close
-    # below the previous low; stop above the bounce + 0.25 ATR(1h); TP1 the dump's low, TP2 the 1.618 extension
-    dump_min_move: float = 0.15
-    dump_vol_x: float = 3.0
-    # eng-57 wide watch: perpetuals outside the universe above this 24h volume (pretraining's floor, research_pumps)
-    wide_min_volume: float = 3_000_000
-    # eng-158: live 1m watch of those perpetuals for PUMP START / DUMP START (smallcap.py): cards + demo like the universe
-    smallcap_watch: bool = False
-    smallcap_minutes: int = 240               # 1m ring per coin (PUMP START 120, the 5m layer 48 bars; ~9 MB / 150)
-    # eng-127: OI build = Pring's rule (strategies/oi_build.py, shadow); the OI robots' thresholds are deleted
-    oi_build_ttl: tuple = (900, 900, 4 * 3600)
-    # ICT optimal trade entry for the continuations (trend / momentum): the pullback into 0.62-0.79 of a leg that left
-    # a fair value gap (displacement); invalid beyond the leg's start (ICT: "past the 100% level")
-    require_displacement: bool = True
-    # eng-127: AUCTION = the failed auction (strategies/classic.failed_auction_event); the ported engine is deleted
-    # lllll SMT / Quasimodo (15m main + 5m entry): the correlate is BTC (ETH for BTC itself); require_if_available;
-    # the 5m inversion FVG within 8 main bars; entries only 02:00-10:00 New York (his session; () = any time)
-    smt_main_bars: int = 500
-    smt_with_trend_only: bool = False
-    smt_ref_window: int = 60
-    smt_ifvg_min_atr: float = 0.03
-    smt_ifvg_search_back: int = 40
-    # ICT kill zones (New York time): London open 02:00-05:00 and New York open 07:00-10:00 (not one 02-10 window)
     smt_session: tuple = ('America/New_York', '02:00', '05:00', '07:00', '10:00')
-    # SMT only against a pair at least this correlated (15m returns, 200 candles): the method's precondition
-    smt_min_correlation: float = 0.7
-    # trendline_bot (15m, sloped lines only)
-    tl_lookback: int = 400
-    tl_pivot: int = 3
-    tl_min_span: int = 40
-    tl_min_touches: int = 3
-    tl_touch_atr: float = 0.25
-    tl_touch_gap: int = 5
-    # eng-150 (plan 4.10, heuristic): the band around a two-swing 1h line whose third touch is the TL TOUCH entry
-    tl_band_atr: float = 0.3
-    # eng-170b: causal rejection confirmation and geometry guard for third-touch candidates
-    tl_rejection_wick_ratio: float = 0.45
-    tl_max_rejection_atr: float = 0.25
-    tl_max_slope_atr: float = 0.15
-    # eng-170b: reject reversals while the outer band is still expanding impulsively
-    bb_expansion_max: float = 1.15
-    # eng-150 (plan 4.1): a sweep / Silver Bullet with no weekly / daily bias is not traded (no 1h-trend substitute)
-    sweep_bias_required: bool = True
-    # eng-150 (plan 4.3, heuristic): an untaken pool this close (x the structure timeframe's ATR) beyond the raid's
-    # extreme takes the waiting zone and the stop
-    zone_move_pool_atr: float = 1.0
-    tl_violation_atr: float = 0.10
-    tl_max_dist_atr: float = 3.0
-    # eng-57: 0 (was 7.5, his 15m bot's cut): on 1h a line spanning 40+ candles is gentler than 0.13 ATR a candle, so
-    # 7.5 degrees left no line at all - 0 events on 20 coins x 250 hours, 9 without it. Steep lines stay out (tl_max_deg)
-    tl_flat_deg: float = 0.0
-    tl_min_pivot_touches: int = 3
-    tl_pivot_tol_atr: float = 0.20
-    tl_max_deg: float = 35.0
-    tl_last_touch_age: int = 40
-    tl_confirm_atr: float = 0.15
-    tl_min_body_atr: float = 0.35
-    tl_max_depth_atr: float = 1.2
-    tl_close_pos_max: float = 0.40
-    trendline_ttl: tuple = (24 * 3600, 24 * 3600, 48 * 3600)   # 1h lines; eng-58: a day for the retest
-    bollinger_ttl: tuple = (4 * 3600, 4 * 3600, 3 * 86400)   # eng-84: W / M on 4h - the trade lives days
 
 
 @dataclass(frozen=True)
@@ -923,7 +522,7 @@ class MarketConfig:
     Market crowd of a setup: how many coins produced a directional setup of the same direction within
     cluster_window_sec (live: BTC swept a 15m high and six alts "swept" theirs in the same 5m candle - one market move,
     the alts' setups are its beta). Every confirmed setup stays a card (no limit on their number: the journal and the
-    ML models learn from all of them); the crowd is journaled (`market_crowd`) and learned as a feature, stats.py
+    the crowd is journaled (`market_crowd`) and stats.py
     splits Edge by it (>= cluster_min = a market move).
     """
     cluster_min: int = 5
@@ -1021,12 +620,12 @@ class NotifyConfig:
     # 'service' messages (feeds down, component errors) go ONLY to the group. Empty group id = channel only.
     group_chat_id: str = ""
     topic_briefing: int = 0       # briefings, cards, recap, macro reminders
-    topic_signals: int = 0        # card events: ENTRY / TP / SL / CLOSED / RESTOP / ADD
+    topic_signals: int = 0        # card events: ENTRY / TP / SL / CLOSED / RESTOP
     topic_alerts: int = 0         # zone reactions / breaks, 15m shocks, bias changes, anomalies
     topic_demo: int = 0           # BingX demo fills / exits / risk stop
     topic_service: int = 0        # feeds down, component errors
     # the owner: no 'in the zone, waiting for the trigger' messages - only what happened to a trade
-    events: tuple = ('ENTRY', 'TP', 'SL', 'CLOSED', 'RESTOP', 'ADD')
+    events: tuple = ('ENTRY', 'TP', 'SL', 'CLOSED', 'RESTOP')
     # the owner's token / channel from the environment (TELEGRAM_BOT_TOKEN / TELEGRAM_CHANNEL_ID) when these are empty
 
 
@@ -1093,32 +692,6 @@ class JournalConfig:
     state_path: str = "data/scanner_state_v2.json"
 
 
-@dataclass(frozen=True)
-class PretrainConfig:
-    """pretrain.py: models trained on the Binance public archive before the bot starts (history.py)."""
-    # Legacy model artifacts are not valid for the v2 feature/strategy
-    # contract. A new artifact must be created explicitly after the journal
-    # has accumulated verified observations.
-    path: str = 'data/v2_pretrained.pkl'
-    # every labelled historical row with its P(edge) features and the prediction made BEFORE learning it
-    dataset_path: str = 'data/v2_pretrain_rows'      # a directory of parquet parts
-    cache_dir: str = 'data/v2_history_cache'
-    months: int = 6
-    min_volume_usd: float = 3_000_000       # every USDT perpetual above it (a larger sample than the live universe)
-    workers: int = 3
-    download_bytes_per_sec: float = 1_000_000
-    # The bot re-runs pretrain.py by itself (a background process at below-normal priority, one worker: the machine
-    # has little free memory) when pretrained.pkl is missing or older than this, and reloads the models when done
-    # the bot re-runs pretrain.py by itself (stale / other logic version); off while the logic is still changing.
-    # audit (2nd part): off - pretrain.py still replays the 15m phases A-F / breakout / sweep of eng-7 (deleted live)
-    # and none of the 13 current strategies, so the weekly background run trained P(edge) on setups the bot no
-    # longer trades (and took the small VPS's RAM / CPU for it)
-    auto: bool = False
-    auto_refresh_days: int = 7
-    auto_workers: int = 1
-    auto_bytes_per_sec: float = 300_000
-    lock_path: str = 'pretrain.lock'
-    log_path: str = 'pretrain.log'
 
 
 @dataclass(frozen=True)
@@ -1137,9 +710,6 @@ class ExecutorConfig:
     # No exchange orders are permitted by the default v2 profile; credentials
     # are environment-only and a separate testnet gate is required.
     enabled: bool = False
-    # eng-147 (the owner): a plan without targets (no R:R to re-check at BingX's price) is not opened when BingX ran
-    # past the signal price in the trade's direction by more than this: N for the Turtles, the working-tf ATR otherwise
-    chase_limit_n: float = 0.5
     chase_limit_atr: float = 0.5
     # eng-169e (the owner, 2026-10-26): no demo entry when BingX's price is off Binance's by more than this (VST small
     # caps drift away from the market: LAB +14%, PONS +8.5% at the exit). Measured on the demo: |basis| >= 0.6% at the
@@ -1217,7 +787,6 @@ class AppConfig:
     levels: LevelsConfig = field(default_factory=LevelsConfig)
     zones: ZonesConfig = field(default_factory=ZonesConfig)
     strategies: StrategiesConfig = field(default_factory=StrategiesConfig)
-    pools: PoolsConfig = field(default_factory=PoolsConfig)
     market: MarketConfig = field(default_factory=MarketConfig)
     web: WebConfig = field(default_factory=WebConfig)
     positioning: PositioningConfig = field(default_factory=PositioningConfig)
@@ -1226,8 +795,6 @@ class AppConfig:
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
-    ml: MLConfig = field(default_factory=MLConfig)
-    pretrain: PretrainConfig = field(default_factory=PretrainConfig)
     recorder: RecorderConfig = field(default_factory=RecorderConfig)
     executor: ExecutorConfig = field(default_factory=ExecutorConfig)
     iceberg: IcebergConfig = field(default_factory=IcebergConfig)
@@ -1306,39 +873,6 @@ def apply_overrides(config: AppConfig, overrides: Dict[str, Dict[str, Any]]) -> 
             if key not in names:
                 raise ValueError(f"Unknown config key [{section}] {key}")
             changes[key] = _coerce(section, key, getattr(current, key), value)
-        # Playbook names were split so independent methodologies cannot share one runtime gate. Keep old local
-        # configuration files safe: the former family aliases expand to every corresponding playbook explicitly.
-        if section == 'strategies' and 'enabled' in changes:
-            expanded = []
-            for mode in changes['enabled']:
-                expanded.extend({'pump': ('pump_start', 'dump_start', 'pump_top', 'dump_bounce'),
-                                 'trendline': ('trendline_break', 'trendline_touch'),
-                                 'sweep': ('sweep', 'silver_bullet'),
-                                 'wyckoff': ('wyckoff', 'cascade'),
-                                 'market_profile': ('value_area', 'auction'),
-                                 'bollinger': ('bollinger_wm', 'bollinger_method3'),
-                                 'breakout': ('breakout', 'bollinger_method1')}.get(mode, (mode,)))
-            changes['enabled'] = tuple(dict.fromkeys(expanded))
-        if section == 'pools' and 'rules' in changes:
-            # Pool rules use the same playbook names as the strategy registry. Expand
-            # legacy family names from older local TOML files so a split playbook never
-            # silently runs without its own pool.
-            aliases = {
-                'pump': ('pump_start', 'dump_start', 'pump_top', 'dump_bounce'),
-                'trendline': ('trendline_break', 'trendline_touch'),
-                'sweep': ('sweep', 'silver_bullet'),
-                'wyckoff': ('wyckoff', 'cascade'),
-                'market_profile': ('value_area', 'auction'),
-                'bollinger': ('bollinger_wm', 'bollinger_method3'),
-                'breakout': ('breakout', 'bollinger_method1'),
-            }
-            expanded_rules = []
-            for rule in changes['rules']:
-                if not isinstance(rule, (list, tuple)) or not rule:
-                    raise ValueError(f"[pools] rules: expected rule tuples, got {rule!r}")
-                names_for_rule = aliases.get(rule[0], (rule[0],))
-                expanded_rules.extend(tuple((name, *rule[1:])) for name in names_for_rule)
-            changes['rules'] = tuple(dict.fromkeys(expanded_rules))
         setattr(config, section, dataclasses.replace(current, **changes))
     return config
 

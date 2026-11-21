@@ -2,8 +2,7 @@
 
 Rows carry source-manifest, feature-schema and execution-model provenance.
 Reference prices, estimated replay values and exchange-confirmed fills are
-separate fields.  The journal does not promote an observation into a strategy
-or ML rule, and its database refuses unmarked legacy rows.
+separate fields. The journal refuses unmarked legacy databases.
 """
 import asyncio
 import bisect
@@ -23,7 +22,6 @@ from levels import simulate
 from strategies import STRATEGIES, confirm
 from scorer import LONG_PHASES, SHORT_PHASES
 from sqlsafe import identifier
-from security import safe_pickle_load
 from core.provenance import fields as provenance_fields
 from core.source_manifest import SOURCE_MANIFEST_VERSION, source_manifest_hash
 
@@ -41,66 +39,13 @@ def is_benchmark_reason(reason: Optional[str]) -> bool:
     return text in BENCHMARK_REASONS or text.startswith('variant_')
 
 
-def wilson_upper(hits: int, n: int, z: float = 1.96) -> float:
-    """The upper end of the 95% Wilson score interval of a proportion (hits of n)."""
-    if n <= 0:
-        return 1.0
-    p = hits / n
-    centre = p + z * z / (2 * n)
-    spread = z * ((p * (1 - p) + z * z / (4 * n)) / n) ** 0.5
-    return min(1.0, (centre + spread) / (1 + z * z / n))
 
 
-def shrinkage_upper(hits: int, n: int, prior: tuple[float, float] = (1.0, 1.0), level: float = 0.95) -> float:
-    """Upper posterior probability with an explicit Beta prior."""
-    if n <= 0:
-        return 1.0
-    hits = min(max(int(hits), 0), int(n))
-    try:
-        from scipy.stats import beta
-        return float(beta.ppf(level, hits + prior[0], n - hits + prior[1]))
-    except ImportError as exc:
-        # Wilson and Beta posterior intervals are not interchangeable.  Falling back silently changed the shrinkage
-        # model on hosts without SciPy (and even returned exactly 1.0 for a perfect one-trade sample), which poisoned
-        # expectancy gates.  SciPy is a declared runtime dependency; fail closed if an incomplete environment starts.
-        raise RuntimeError('scipy is required for shrinkage_upper Beta posterior intervals') from exc
 
 
 def _anchor_json(plan: Optional[Dict]) -> Optional[str]:
     anchor = (plan or {}).get('anchor')
     return json.dumps(anchor, separators=(',', ':'), default=float) if anchor else None
-
-
-def load_pretrained() -> Optional[Dict]:
-    """Load only a manifest-compatible v2 artifact; legacy archive models are rejected."""
-    import os
-    path = CONFIG.pretrain.path
-    if not os.path.exists(path):
-        MODEL_STATUS.update(pretrained='missing', reason='artifact_missing')
-        return None
-    try:
-        state = safe_pickle_load(path, os.path.dirname(path))
-        from core.model_provenance import validate_manifest
-        valid, reason = validate_manifest(path, state, require=True)
-        if not valid:
-            MODEL_STATUS.update(pretrained='rejected', reason=reason)
-            logging.getLogger(__name__).warning("Pretrained model rejected: %s", reason)
-            return None
-        MODEL_STATUS.update(pretrained='accepted', reason='manifest_valid')
-        return state
-    except Exception as e:
-        MODEL_STATUS.update(pretrained='rejected', reason=type(e).__name__)
-        logging.getLogger(__name__).warning(f"Pretrained models unreadable ({type(e).__name__} {e}); run pretrain.py again")
-        return None
-
-
-def pretrained_current(state: Optional[Dict]) -> bool:
-    """
-    Compatibility check retained for forensic artifacts. v2 does not enable
-    this model until a new task, schema and OOS protocol are approved.
-    """
-    return (bool(state) and state.get('logic_version') == CONFIG.journal.logic_version
-            and state.get('success_generator') == 'live-loopside-v1')
 
 
 def _strategy_of(group_key: str) -> Optional[str]:
@@ -122,7 +67,6 @@ logger = logging.getLogger(__name__)
 
 FEATURE_SCHEMA_VERSION = 'features-v3'
 EXECUTION_MODEL_VERSION = 'execution-v2-reference-only'
-MODEL_STATUS = {'pretrained': 'not_loaded', 'reason': None}
 
 # Horizon label -> minutes after the signal
 # 8h = a trade's lifetime (levels.trade_ttl_sec): entries are replayed over it (a 4h replay marked every longer trade
@@ -371,10 +315,9 @@ EXTRA_COLUMNS = {
     'agg_ready': 'INTEGER', 'top_venue': 'TEXT', 'top_venue_share': 'REAL', 'liq_long_5m': 'REAL',
     'liq_short_5m': 'REAL', 'cluster': 'INTEGER', 'depth_imb': 'REAL', 'top_ratio': 'REAL', 'basis': 'REAL',
     'sec_into_candle': 'INTEGER',
-    # ml.py: IsolationForest score, market regime, P(4h edge > 0) of the online model (shadow)
-    'ml_score': 'REAL', 'regime': 'TEXT', 'p_edge': 'REAL',
-    # eng-174: P(trade) of the entry (shadow) and the trade's exit time on its ENTRY row (real label interval)
-    'p_trade': 'REAL', 'exit_ts_ms': 'INTEGER',
+    # Market regime is a deterministic telemetry label; the removed ML fields
+    # are intentionally absent from new journals.
+    'regime': 'TEXT', 'exit_ts_ms': 'INTEGER',
     'source_commit': 'TEXT', 'implementation_hash': 'TEXT', 'source_dirty': 'INTEGER',
     'feature_schema_version': 'TEXT',
     # mtf-5: level-map sources of the entry zone / targets / stop, card outcomes (kind='card') with their reason
@@ -421,7 +364,7 @@ EXTRA_COLUMNS = {
     'btc_below_ema50_4h': 'INTEGER', 'liq_cascade_2h': 'REAL', 'mkt_down_alt': 'INTEGER', 'smt_majors': 'INTEGER',
     'nr4': 'INTEGER', 'nr7': 'INTEGER', 'inside_day': 'INTEGER', 'atr_ratio': 'REAL', 'vol_regime': 'TEXT',
     'range_tf': 'TEXT', 'range_pos_tf': 'REAL', 'range_pos_1h': 'REAL', 'zone_moved': 'TEXT', 'zone_move_atr': 'REAL', 'sl_old': 'REAL', 'sl_near': 'REAL',
-    # eng-159: the pump / dump detector's features (strategies.pd_features)
+    # historical Pump/Dump feature columns retained for old journal rows
     'rvol_1m_med': 'REAL', 'pd_vol_ratio_5m': 'REAL', 'pd_vol_cluster': 'INTEGER', 'pd_range_ratio': 'REAL',
     'pd_move3': 'REAL', 'pd_move6': 'REAL', 'pd_move12': 'REAL', 'pd_breakout': 'REAL', 'pd_quiet': 'REAL',
     'pd_late': 'INTEGER', 'pd_spike_fail': 'INTEGER', 'pd_phase': 'TEXT', 'pd_activation_lead_s': 'REAL',
@@ -469,7 +412,7 @@ FEATURE_KEYS = {
     'agg_oi_change_5m': 'agg_oi_change_5m', 'agg_oi_change_1h': 'agg_oi_change_1h', 'oi_venues': 'oi_venues',
     'top_venue': 'top_venue', 'top_venue_share': 'top_venue_share',
     'liq_long_5m': 'liq_long_5m', 'liq_short_5m': 'liq_short_5m', 'depth_imb': 'depth_imb', 'top_ratio': 'top_ratio',
-    'basis': 'basis', 'ml_score': 'ml_score', 'regime': 'regime',
+    'basis': 'basis', 'regime': 'regime',
     'ls_global': 'ls_global', 'ls_top': 'ls_top', 'hl_net_usd': 'hl_net_usd', 'cb_premium': 'cb_premium',
     'market_crowd': 'market_crowd', 'mkt_1h': 'mkt_1h', 'mkt_4h': 'mkt_4h', 'btc_1h': 'btc_1h', 'btc_4h': 'btc_4h', 'mkt_1d': 'mkt_1d', 'btc_1d': 'btc_1d',
     'coin_trend': 'coin_trend', 'vol_ratio': 'vol_ratio', 'volume_24h': 'volume_24h',
@@ -498,56 +441,10 @@ FEATURE_KEYS = {
     'xau_chg_1h': 'xau_chg_1h', 'xau_chg_24h': 'xau_chg_24h', 'oil_chg_1h': 'oil_chg_1h', 'oil_chg_24h': 'oil_chg_24h', 'spy_chg_1h': 'spy_chg_1h', 'spy_chg_24h': 'spy_chg_24h', 'qqq_chg_1h': 'qqq_chg_1h', 'qqq_chg_24h': 'qqq_chg_24h', 'us_session': 'us_session', 'vix_prev': 'vix_prev', 'fng': 'fng', 'etf_flow_1d': 'etf_flow_1d', 'etf_flow_3d': 'etf_flow_3d',
 }
 
-# anomaly label -> (median |4h move| / the coin's usual |4h move|, n): refreshed hourly (refresh_anomaly_effects)
-ANOMALY_EFFECT: Dict[str, tuple] = {}
-
-# (setup, regime) -> (results, upper end of the 90% interval of its 4h Edge): refreshed hourly from the journal
-REGIME_STATS: Dict[Tuple[str, str], Tuple[int, float]] = {}      # (setup, regime) -> (4h blocks, p of Edge >= 0)
-REGIME_MUTED: set = set()                                          # (setup, regime) proven negative (BH-controlled)
-
-# Rows whose 4h label windows overlap ride one market move: the automatic rules resample 4h blocks of one direction
-BLOCK_MS = 4 * 3_600_000
-
-
-def block_of(ts_ms: int, direction: int) -> tuple:
-    return ts_ms // BLOCK_MS, direction
-
-
-def proven_negative(groups: Dict[tuple, Dict[tuple, List[float]]], min_blocks: int, q: float,
-                    seed: int) -> Tuple[Dict[tuple, Tuple[int, float]], set]:
-    """
-    For each group (4h blocks of Edge values): a block-bootstrap p-value of "the mean Edge is >= 0"; the groups
-    proven negative with the Benjamini-Hochberg false discovery rate q over all groups tested (a setup x regime
-    grid is dozens of tests at once: without the correction some mutes are chance).
-    """
-    rng = np.random.default_rng(seed)
-    stats: Dict[tuple, Tuple[int, float]] = {}
-    for key, blocks_by_id in groups.items():
-        blocks = list(blocks_by_id.values())
-        n = len(blocks)
-        if n < min_blocks:
-            stats[key] = (n, 1.0)
-            continue
-        draws = 2000
-        # the mean of the pooled values of n resampled blocks = sum of their sums / sum of their sizes
-        sums = np.array([sum(b) for b in blocks], dtype=float)
-        sizes = np.array([len(b) for b in blocks], dtype=float)
-        idx = rng.integers(0, n, size=(draws, n))
-        at_or_above = int((sums[idx].sum(axis=1) / sizes[idx].sum(axis=1) >= 0).sum())
-        stats[key] = (n, (at_or_above + 1) / (draws + 1))
-    tested = sorted((p, key) for key, (n, p) in stats.items() if n >= min_blocks)
-    m = len(tested)
-    cutoff = 0
-    for i, (p, _) in enumerate(tested, 1):
-        if p <= q * i / m:
-            cutoff = i
-    return stats, {key for _, key in tested[:cutoff]}
-
-
 # ---------------------------------------------------------------------- classification
 
 def price_anomaly(sig: Dict) -> bool:
-    """Same rule as PhaseScorer.flag_tier_0_anomaly for the 5m price move (floor + the coin's own z-score)."""
+    """Same rule as MarketEventScorer.flag_tier_0_anomaly for the 5m price move (floor + the coin's own z-score)."""
     t0 = CONFIG.tier0
     px, z = sig.get('price_change_5m', 0.0) or 0.0, sig.get('price_z', 0.0) or 0.0
     if abs(px) <= t0.price_change_5m_threshold:
@@ -666,9 +563,6 @@ def classify(sig: Dict) -> Tuple[str, str, int]:
         return 'anomaly', 'OI SURGE' if oi > 0 else 'OI FLUSH', 0
     if one_venue(sig):
         return 'anomaly', 'ONE-VENUE', 0
-    if sig.get('rule_anomaly') is False:
-        # Flagged by the IsolationForest only: an unusual combination, no single threshold crossed
-        return 'anomaly', 'UNUSUAL', 0
     if abs(px) < t0.absorption_max_move:
         # A small price response is an observation. Without the order book it
         # cannot establish passive absorption or a participant's intent.
@@ -696,10 +590,6 @@ def veto_reason(group_key: str, sig: Dict) -> Optional[str]:
                 led = bool(sig.get('perp_led_long') if direction > 0 else sig.get('perp_led_short'))
             if led and crowded(sig, direction):
                 return 'perp_led'
-    # Proven negative in the current market regime (enough independent 4h blocks, BH-controlled: proven_negative)
-    regime = sig.get('regime')
-    if CONFIG.ml.regime_veto and regime and (group_key, regime) in REGIME_MUTED:
-        return 'regime'
     return None
 
 
@@ -713,7 +603,7 @@ _FAMILIES = {
     'ABSORPTION': 'VOLUME', 'VOLUME SPIKE': 'VOLUME',
     'OI SURGE': 'OI', 'OI FLUSH': 'OI',
     'WHALES BUY': 'WHALES', 'WHALES SELL': 'WHALES', 'ALGO BUY': 'WHALES', 'ALGO SELL': 'WHALES',
-    'ONE-VENUE': 'VENUE', 'UNUSUAL': 'ML',
+    'ONE-VENUE': 'VENUE',
 }
 
 
@@ -784,37 +674,6 @@ class SignalJournal:
         self._snapshot_cache: Dict[int, np.ndarray] = {}
         self._snapshot_times_at = 0.0
         self._symbol_index: Dict[str, int] = {}
-        self.success = None
-        self.trade = None
-        self.model_status = MODEL_STATUS
-        self.model_status.update(edge_mode='shadow', trade_mode='shadow', edge_mature=False, trade_mature=False)
-        self._trade_learned: set = set()      # entry row ids the P(trade) model has learned (warm start vs live close)
-        if not STRATEGIES:
-            self.model_status.update(edge_mode='quarantined', trade_mode='quarantined',
-                                     reason='source_gated_registry_empty')
-        if CONFIG.ml.trade_enabled and STRATEGIES:
-            try:
-                from ml import TradeModel
-                self.trade = TradeModel()
-                self.model_status['trade_mature'] = bool(self.trade.mature)
-            except Exception as e:
-                logger.warning(f"P(trade) model unavailable: {e}")
-        if CONFIG.ml.success_enabled and STRATEGIES:
-            try:
-                from ml import SuccessModel
-                self.success = SuccessModel()
-                self.model_status['edge_mature'] = bool(self.success.mature)
-            except Exception as e:
-                logger.warning(f"P(edge) model unavailable: {e}")
-            pretrained = load_pretrained()
-            if pretrained and pretrained.get('success') and not pretrained_current(pretrained):
-                logger.warning("Pretrained P(edge) has incompatible logic or event generator: not loaded. "
-                               "Legacy pretrain.py cannot supply live-loopside-v1 events.")
-            elif self.success is not None and pretrained and pretrained.get('success'):
-                self.success.load_pretrained(pretrained['success'])
-                self.model_status['edge_mature'] = bool(self.success.mature)
-                logger.info(f"P(edge) model: pretrained on {pretrained['rows']} historical rows of {pretrained['coins']} "
-                            f"coins ({pretrained['start']} .. {pretrained['end']}); the journal replay continues it")
 
     def _assert_v2_database(self) -> None:
         """Refuse to reinterpret an unmarked legacy journal as a v2 journal."""
@@ -984,8 +843,6 @@ class SignalJournal:
                 if kind == 'setup':
                     row['reason'] = sig.get('setup_note')
                 row['perp_led'] = int(bool(sig.get('perp_led_long') if direction > 0 else sig.get('perp_led_short')))
-                row['p_edge'] = self.success.predict(row) if self.success is not None and direction else None
-                sig['p_edge'] = row['p_edge']
                 rows.append(row)
             if rows:
                 self._insert(rows)
@@ -1023,7 +880,7 @@ class SignalJournal:
                     'confirms': json.dumps(getattr(tracked, 'confirms', None) or {}),
                     'conf_n': sum(1 for k, v in (getattr(tracked, 'confirms', None) or {}).items()
                                   if not k.startswith('_') and confirm.positive(v)),
-                    'perp_led': 0, 'p_edge': tracked.sig.get('p_edge'),
+                    'perp_led': 0,
                     'tp1_src': lv.get('tp1_src'), 'tp2_src': lv.get('tp2_src'), 'tp3_src': lv.get('tp3_src'),
                     'tp1_stepped': lv.get('tp1_stepped'),   # eng-169k: levels stepped over to reach TP1 >= 0.5R
                     'range_pos': lv.get('range_pos'),
@@ -1067,8 +924,6 @@ class SignalJournal:
         # rows of their own like variant_*: they took the card's one veto slot and the method's own later veto was lost
         shadow = "COALESCE(is_benchmark_variant, 0) = 1"
         is_shadow = bool(row.get('is_benchmark_variant'))
-        if self.trade is not None:
-            row['p_trade'] = self.trade.predict(row)
         with self._lock:
             if row['vetoed'] and self.conn.execute(
                     "SELECT 1 FROM signals WHERE kind = 'entry' AND symbol = ? AND group_key = ? AND setup_ts_ms = ? "
@@ -1160,9 +1015,6 @@ class SignalJournal:
                                    getattr(tracked, 'trade_mae_r', None), row['card_r_low'], row['ts_ms'],
                                    tracked.symbol, f"ENTRY {tracked.group_key}", int(tracked.created * 1000)))
             self.conn.commit()
-        if tracked.entered_at and tracked.final_r is not None:
-            self._learn_trade(tracked.symbol, f"ENTRY {tracked.group_key}", int(tracked.created * 1000))
-
     def record_rush(self, symbol: str, direction: int, price: float, sig: Dict) -> None:
         """eng-89: a RUSH BUY / RUSH SELL row (kind 'rush'): data collection, evaluated by the ret_* horizons."""
         row = self._base_row(int(time.time() * 1000), symbol, 'rush', 'RUSH BUY' if direction > 0 else 'RUSH SELL',
@@ -1232,7 +1084,7 @@ class SignalJournal:
     async def arecord_liq_levels(self, ts_ms, symbol, ref_price, levels):
         return await asyncio.to_thread(self.record_liq_levels, ts_ms, symbol, ref_price, levels)
 
-    # ------------------------------------------------------------------ market baseline / ML
+    # ------------------------------------------------------------------ market baseline
 
     def universe_return(self, ts_ms: int, minutes: int, stat: str = 'mean') -> Optional[float]:
         """
@@ -1297,249 +1149,13 @@ class SignalJournal:
             finally:
                 self.conn.row_factory = None
 
-    def warm_start(self) -> int:
-        """Replay every labelled directional row into the P(edge) model (state = the journal itself)."""
-        if self.success is None:
-            return 0
-        from ml import label_of
-        learned = 0
-        for row in self._labelled_rows():
-            label = label_of(row, self.universe_return(row['ts_ms'], 240, 'median'))
-            if label is not None:
-                self.success.learn(row, label)
-                learned += 1
-        if learned:
-            self.model_status['edge_mature'] = bool(self.success.mature)
-            logger.info(f"P(edge) model warmed up on {learned} journal rows ({self.success.drifts} drift resets)")
-        return learned
 
-    def _trade_rows(self, where: str, args: tuple) -> List[sqlite3.Row]:
-        with self._lock:
-            self.conn.row_factory = sqlite3.Row
-            try:
-                return self.conn.execute(
-                    "SELECT * FROM signals WHERE kind = 'entry' AND COALESCE(quarantined, 0) = 0 "
-                    "AND vetoed IS NULL AND card_r IS NOT NULL AND "
-                    + where, args).fetchall()
-            finally:
-                self.conn.row_factory = None
 
-    def _learn_trade_row(self, row) -> bool:
-        from ml import trade_label
-        label = trade_label(row)
-        with self._lock:
-            if label is None or row['id'] in self._trade_learned:
-                return False
-            self._trade_learned.add(row['id'])
-        try:
-            self.trade.learn(row, label)
-            self.model_status['trade_mature'] = bool(self.trade.mature)
-        except Exception:
-            with self._lock:
-                self._trade_learned.discard(row['id'])
-            raise
-        return True
 
-    def _learn_trade(self, symbol: str, group_key: str, setup_ts_ms: int):
-        """eng-174: a closed trade teaches P(trade) now - at its real exit, never before (the label is its result)."""
-        if self.trade is None:
-            return
-        try:
-            for row in self._trade_rows("symbol = ? AND group_key = ? AND setup_ts_ms = ?", (symbol, group_key, setup_ts_ms)):
-                self._learn_trade_row(row)
-        except Exception as e:
-            logger.warning(f"P(trade) learn {symbol}: {e!r}")
 
-    def warm_start_trades(self) -> int:
-        """Replay the closed trades of trade_history_days in exit order (rows before eng-174: the card row's time)."""
-        if self.trade is None:
-            return 0
-        since = int((time.time() - CONFIG.ml.trade_history_days * 86_400) * 1000)
-        rows = self._trade_rows("ts_ms >= ?", (since,))
-        if any(r['exit_ts_ms'] is None for r in rows):
-            with self._lock:
-                exits = dict(((s, g, t), e) for s, g, t, e in self.conn.execute(
-                    "SELECT symbol, 'ENTRY ' || substr(group_key, instr(group_key, ' ') + 1), setup_ts_ms, ts_ms "
-                    "FROM signals WHERE kind = 'card' AND card_r IS NOT NULL AND ts_ms >= ?", (since,)))
-        else:
-            exits = {}
-        def exit_of(r):
-            return r['exit_ts_ms'] or exits.get((r['symbol'], r['group_key'], r['setup_ts_ms'])) or r['ts_ms']
-        learned = sum(self._learn_trade_row(r) for r in sorted(rows, key=exit_of))
-        logger.info(f"P(trade) model warmed up on {learned} closed trades ({self.trade.drifts} drift resets)")
-        return learned
 
-    def refresh_anomaly_effects(self, days: float = 14.0) -> int:
-        """
-        Each anomaly label's effect, measured against the coin itself: the median of |4h move after the label| /
-        the coin's median |4h move| (its universe snapshots over the same
-        days). This is descriptive telemetry only; it is not a strategy edge
-        or a causal effect estimate.
-        """
-        since = int((time.time() - days * 86_400) * 1000)
-        norm = lambda s: s.replace('/USDT:USDT', 'USDT').replace('/', '')
-        with self._lock:
-            rows = self.conn.execute("SELECT group_key, symbol, ret_4h FROM signals WHERE kind = 'anomaly' AND "
-                                     "ret_4h IS NOT NULL AND ts_ms >= ?", (since,)).fetchall()
-            # only the labelled coins' snapshots (the whole universe was ~800k rows, ~10s of Python per refresh)
-            wanted = {norm(s) for _, s, _ in rows}
-            names = [u for (u,) in self.conn.execute("SELECT DISTINCT symbol FROM universe WHERE ts_ms >= ?", (since,))
-                     if norm(u) in wanted]
-            uni = self.conn.execute(
-                f"SELECT ts_ms, symbol, price FROM universe WHERE ts_ms >= ? AND symbol IN ({','.join('?' * len(names))})",
-                (since, *names)).fetchall() if names else []
-        usual: Dict[str, float] = {}
-        if uni:
-            syms = np.array([norm(s) for _, s, _ in uni])     # one series per coin however a snapshot spelled it
-            ts_all = np.array([t for t, _, _ in uni], dtype=np.int64)
-            px_all = np.array([p if p else np.nan for _, _, p in uni], dtype=float)
-            order = np.lexsort((ts_all, syms))            # by symbol, then time
-            syms, ts_all, px_all = syms[order], ts_all[order], px_all[order]
-            names, starts = np.unique(syms, return_index=True)
-            for name, lo, hi in zip(names, starts, list(starts[1:]) + [len(syms)]):
-                ts, px = ts_all[lo:hi], px_all[lo:hi]
-                target = ts + 4 * 3_600_000
-                j = np.searchsorted(ts, target)
-                ok = j < len(ts)
-                jj = np.where(ok, j, 0)
-                ok &= np.abs(ts[jj] - target) <= 600_000
-                moves = np.abs(px[jj][ok] / px[ok] - 1)
-                moves = moves[np.isfinite(moves)]
-                if len(moves) > 20:
-                    # The effect denominator is defined as the coin's median
-                    # absolute move; using a mean here made the reported ratio
-                    # depend on outliers while the numerator used a median.
-                    usual[str(name)] = float(np.median(moves))
-        ratios: Dict[str, list] = {}
-        for label, s, r4 in rows:
-            base = usual.get(norm(s))
-            if base:
-                ratios.setdefault(label, []).append(abs(r4) / base)
-        ANOMALY_EFFECT.clear()
-        ANOMALY_EFFECT.update({k: (float(np.median(v)), len(v)) for k, v in ratios.items() if len(v) >= 25})
-        return len(ANOMALY_EFFECT)
 
-    def refresh_regime_stats(self) -> int:
-        """
-        4h Edge per (setup, regime) for journal.veto_reason: a (setup, regime) is muted once its Edge is proven
-        negative over >= regime_veto_min_n independent 4h blocks, with the false discovery rate controlled over the
-        whole grid (proven_negative).
-        """
-        groups: Dict[Tuple[str, str], Dict[tuple, List[float]]] = {}
-        for row in self._labelled_rows():
-            if not row['regime']:
-                continue
-            base = self.universe_return(row['ts_ms'], 240)
-            if base is not None:
-                groups.setdefault((row['group_key'], row['regime']), {}).setdefault(
-                    block_of(row['ts_ms'], row['direction']), []).append(row['direction'] * (row['ret_4h'] - base))
-        stats, muted = proven_negative(groups, CONFIG.ml.regime_veto_min_n, CONFIG.ml.rule_fdr, seed=3)
-        REGIME_STATS.clear()
-        REGIME_STATS.update(stats)
-        if muted != REGIME_MUTED:
-            logger.info(f"Regime stats: muted in their regime: {sorted(muted)}")
-        REGIME_MUTED.clear()
-        REGIME_MUTED.update(muted)
-        return len(stats)
 
-    def refresh_hit_rates(self) -> int:
-        """
-        p(TP1 before the stop) per SETUP (audit C09) from the replayed entries of the last 30 days (passed and vetoed: the
-        replay is the same), decided ones (TP1 / TP2 / TP3 vs SL) -> strategies.geometry.HIT_RATE (p, n, p_upper). A
-        DESCRIPTIVE rate of reaching each target before the stop (audit 2026-10-18 P1 #5): the entry check turns it into
-        the expectancy of the three-thirds exit only, vetoing a plan that exits that way when even the upper end of the
-        95% Wilson interval does not pay; it is not the expectancy of the whole exit policy (trail, partials, time
-        exits), and entries of one market move are not independent draws, so the interval is optimistic.
-        """
-        from strategies import geometry, STRATEGIES
-        if not STRATEGIES:
-            # No source-backed strategy is active in v2. Legacy hit rates
-            # cannot change the new execution contract.
-            geometry.HIT_RATE.clear()
-            return 0
-        since = int((time.time() - 30 * 86400) * 1000)
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT group_key, outcome, logic_version FROM signals WHERE kind = 'entry' "
-                "AND COALESCE(quarantined, 0) = 0 AND ts_ms >= ? AND "
-                "outcome IN ('TP1', 'TP2', 'TP3', 'SL') AND strategy IS NOT NULL AND tp1 IS NOT NULL AND "
-                "COALESCE(vetoed, '') NOT IN ('low_rr', 'flow_entry', 'weak_mss', 'reclaim_entry', 'bb3_shadow', 'rsi2x_shadow', "
-                "'tl_em_shadow', 'oi_shadow', 'cascade_shadow', 'rsi2_crossback_shadow', 'connors_short_shadow')",
-                (since,)).fetchall()
-        # audit 2026-10-18: not the entries vetoed 'low_rr' either - their TP1 sat too close to pay (79% hit of 4177 in
-        # 30 days vs 29% of the traded ones), which put every setup's p far above what an entry the gate passes reaches
-        # eng-102: only entries WITH a TP1 (a target-less system - Bollinger / ORB / breakout rows with tp1 NULL - only
-        # ever ends 'SL' here: Bollinger measured p 0% and every entry was vetoed 'expectancy -1.00R') and of the
-        # current logic (keep_waiting_from on: the older versions had other targets / stops); the shadow ALTERNATIVE
-        # entries (flow_entry / weak_mss: never traded, TP1 at 0.03-0.4 R) made sweep's p 97%
-        from signal_book import version_no
-        floor = version_no(CONFIG.journal.keep_waiting_from)
-        counts: Dict[str, List[int]] = {}
-        for strategy, outcome, lv in rows:
-            if version_no(lv) < floor:
-                continue
-            # audit C13: one key form for writer and reader (the plan asks by 'SWEEP LOW', the row is 'ENTRY SWEEP LOW')
-            # [SL, reached TP1, reached TP2, reached TP3]: each third's own p(its target before the stop)
-            c = counts.setdefault(geometry.setup_key(strategy), [0, 0, 0, 0])
-            if outcome == 'SL':
-                c[0] += 1
-            else:
-                for k in range(1, int(outcome[2]) + 1):
-                    c[k] += 1
-        # eng-124: no fixed n >= 30 (a 60% rate after 20-50 trades is anywhere in 35-85% / 46-74%): every strategy with
-        # decided entries gets its rate AND the upper end of its 95% Wilson interval; the veto uses the upper end
-        rates = {s: (h1 / (h1 + sl), h1 + sl, shrinkage_upper(h1, h1 + sl),
-                     shrinkage_upper(h2, h1 + sl), shrinkage_upper(h3, h1 + sl))
-                 for s, (sl, h1, h2, h3) in counts.items() if h1 + sl > 0}
-        geometry.HIT_RATE.clear()
-        geometry.HIT_RATE.update(rates)
-        return len(rates)
-
-    def refresh_confirm_stats(self) -> int:
-        """
-        Promote a confirmation to required for a strategy (strategies.confirm.PROMOTED) once the strategy's entries
-        WITHOUT it have a negative Edge proven over >= promote_min_clusters independent 4h blocks, with the false
-        discovery rate controlled over every (strategy, confirmation) tested (proven_negative). Only entries of the
-        current logic version count.
-        """
-        from strategies import STRATEGIES
-        if not CONFIG.orderflow.promote_confirmations or not STRATEGIES:
-            return 0
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT ts_ms, direction, strategy, confirms, ret_4h FROM signals WHERE kind = 'entry' "
-                "AND COALESCE(quarantined, 0) = 0 AND ret_4h IS NOT NULL AND confirms IS NOT NULL AND logic_version = ?",
-                (CONFIG.journal.logic_version,)).fetchall()
-        groups: Dict[Tuple[str, str], Dict[tuple, List[float]]] = {}
-        for ts_ms, direction, strategy, confirms, ret in rows:
-            base = self.universe_return(ts_ms, 240)
-            if base is None or not strategy or not direction:
-                continue
-            for name, value in json.loads(confirms or '{}').items():
-                if value is False:
-                    groups.setdefault((strategy, name), {}).setdefault(block_of(ts_ms, direction), []).append(
-                        direction * (ret - base))
-        _, promoted = proven_negative(groups, CONFIG.orderflow.promote_min_clusters, CONFIG.ml.rule_fdr, seed=5)
-        if promoted != confirm.PROMOTED:
-            logger.info(f"Confirmations required by the journal: {sorted(promoted)}")
-        confirm.PROMOTED.clear()
-        confirm.PROMOTED.update(promoted)
-        return len(promoted)
-
-    def coin_results(self, since_ms: int) -> List[Tuple[str, str, int, int, float]]:
-        """(strategy, symbol, ts_ms, direction, net R) of every non-vetoed entry since `since_ms` of the logic family
-        judged now (CONFIG.journal.verdict_since on): the trade's own result (card_r, on the entry row since eng-86) only.
-        audit 2026-10-18 P1 #5: the replay's R to TP1 (r_tp1) is another trade - all out at TP1 - and is no longer
-        substituted for a missing card_r (an open trade or a row before eng-86 is left out, not given a model result);
-        no coin is excluded on the results of a logic that no longer runs."""
-        from stats import version_no
-        floor = version_no(CONFIG.journal.verdict_since)
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT strategy, symbol, ts_ms, direction, card_r, logic_version FROM signals "
-                "WHERE kind = 'entry' AND COALESCE(quarantined, 0) = 0 AND card_r IS NOT NULL "
-                "AND (vetoed IS NULL OR vetoed = '') AND strategy IS NOT NULL AND ts_ms >= ?", (since_ms,)).fetchall()
-        return [r[:5] for r in rows if version_no(r[5]) >= floor]
 
     def summary(self) -> Tuple[int, int]:
         """(signals logged, signals with a 4h outcome)."""
@@ -1606,10 +1222,6 @@ class SignalJournal:
                 if time.time() - last_regime_stats >= 3600:
                     last_regime_stats = time.time()
                     # audit N17: the measured p(TP1) follows the new outcomes (was computed once at the start)
-                    await asyncio.to_thread(self.refresh_hit_rates)
-                    await asyncio.to_thread(self.refresh_regime_stats)
-                    await asyncio.to_thread(self.refresh_confirm_stats)
-                    await asyncio.to_thread(self.refresh_anomaly_effects)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1687,9 +1299,6 @@ class SignalJournal:
         with self._lock:
             self.conn.execute(f"UPDATE signals SET {sets} WHERE id = ?", (*updates.values(), signal_id))
             self.conn.commit()
-        if label == '4h' and self.success is not None and row.get('direction') and row.get('kind') not in ('entry', 'card', 'rush'):
-            self._learn(signal_id)
-
     @staticmethod
     def _replay(row: Dict, window: List) -> Dict:
         """Replay risk levels with an explicitly estimated, never exchange-confirmed fill."""
@@ -1763,21 +1372,6 @@ class SignalJournal:
             self.conn.execute(f"UPDATE signals SET {sets} WHERE id = ?", (*updates.values(), row['id']))
             self.conn.commit()
 
-    def _learn(self, signal_id: int):
-        """Feed a freshly labelled directional row to the online P(edge) model."""
-        from ml import label_of
-        with self._lock:
-            self.conn.row_factory = sqlite3.Row
-            try:
-                row = self.conn.execute("SELECT * FROM signals WHERE id = ?", (signal_id,)).fetchone()
-            finally:
-                self.conn.row_factory = None
-        if row is None or row['kind'] in ('entry', 'card') or row['logic_version'] != CONFIG.journal.logic_version:
-            return
-        label = label_of(row, self.universe_return(row['ts_ms'], 240, 'median'))
-        if label is not None:
-            self.success.learn(row, label)
-            self.model_status['edge_mature'] = bool(self.success.mature)
 
     def close(self):
         with self._lock:

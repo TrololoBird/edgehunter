@@ -109,7 +109,7 @@ def pct_rank(x: np.ndarray, n: int) -> np.ndarray:
 
 def adx_talib(h, l, c, n: int = 14):
     """(+DI, -DI, ADX) aligned with the bars, TA-Lib's ADX (unstable period 0): Wilder sums seeded with the first n-1
-    true ranges / directional moves, the first ADX the mean of n DX values (audit E06: strategies.regime used another
+    true ranges / directional moves, the first ADX the mean of n DX values (audit E06 compared the earlier regime formula
     seed and zero-filled the early DX, 23.8 vs 26.1 at the threshold 25)."""
     h, l, c = (np.asarray(x, dtype=float) for x in (h, l, c))
     m = len(c)
@@ -183,7 +183,7 @@ def indicators(k: np.ndarray) -> dict:
     mfi = 100 - 100 / (1 + pos / np.maximum(neg, 1e-12))
     obv = np.cumsum(np.sign(delta) * base)
     # Lambert: the mean deviation of the window's typical prices from the CURRENT window's mean (each deviation from
-    # its own window's mean read cci_extreme differently in 11% of cases - research/talib_check.md)
+        # Keep the calculation window explicit so the journaled value is reproducible.
     tp_sma = sma(tp, 20)
     mean_dev = np.full_like(tp, np.nan)
     if len(tp) >= 20:

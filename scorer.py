@@ -18,26 +18,17 @@ FUTURES_COLUMNS = {'oi_change_pct': 'oi_change_pct', 'oi_change_short': 'oi_chan
 # Per-symbol live extras joined onto the scored frame (scanner: aggregated multi-venue 15m flow)
 EXTRA_COLUMNS = ('agg_fut_delta_1h', 'agg_spot_extra_1h', 'agg_ready')
 
-PHASE_MAX = {'A': 4, 'B': 3, 'C': 5, 'D': 5, 'E': 7, 'F': 5}
-# Phases per side: bullish A accumulation, B spring, E capitulation, F markup; bearish C distribution, D breakdown
+# Historic phase-column grouping retained for journal-row compatibility.
 LONG_PHASES, SHORT_PHASES = 'ABEF', 'CD'
 
 
-class PhaseScorer:
+class MarketEventScorer:
     """
-    Legacy phase-scoring container retained only for forensic comparison.
+    Scores raw market anomalies for telemetry; never emits a directional setup.
 
-    The former implementation assigned Wyckoff names and directional position
-    intent to indirect price/OI/CVD patterns. That mapping is not a verified
-    published method and is disabled by default. ``calculate_scores`` fails
-    closed if a caller attempts to re-enable it; v2 exposes observed features
-    without converting them into accumulation, distribution, liquidation, or
-    new-position claims.
+    Legacy phase columns are returned as neutral values to preserve the journal
+    shape while old rows remain available for statistics.
     """
-
-    def __init__(self):
-        self.cfg = CONFIG.metrics
-        self.sc = CONFIG.scoring
 
     def calculate_scores(
         self,
@@ -88,25 +79,17 @@ class PhaseScorer:
         # Tier-0 flags first: phase E reads the liquidation-cascade flag
         df = self.flag_tier_0_anomaly(df)
         df = self._spot_perp(df)
-        if self.sc.phase_scoring_enabled:
-            raise RuntimeError("legacy phase scorer is quarantined; no source-verified v2 phase contract exists")
-        if not self.sc.phase_scoring_enabled:
-            # The legacy A-F scorer attached Wyckoff phase names to indirect
-            # price/OI/CVD patterns. Those names are not a verified method and
-            # therefore cannot be emitted by the v2 working pipeline. Preserve
-            # the observable columns as neutral values for diagnostics.
-            neutral = []
-            for phase in 'abcdef':
-                neutral.extend((pl.lit(0).alias(f'score_phase_{phase}'),
-                                pl.lit(False).alias(f'phase_{phase}_active')))
-            return self._calculate_total_scores(df.with_columns(neutral))
-        df = self._score_phase_a_accumulation(df)
-        df = self._score_phase_b_spring(df)
-        df = self._score_phase_c_distribution(df)
-        df = self._score_phase_d_dump(df)
-        df = self._score_phase_e_capitulation(df)
-        df = self._score_phase_f_markup(df)
-        return self._calculate_total_scores(df)
+        # The former A-F phase labels mixed indirect price/OI/flow heuristics
+        # with Wyckoff terminology. Preserve their stored output shape as
+        # neutral telemetry while Tier-0 anomalies remain independent.
+        neutral = []
+        for phase in 'abcdef':
+            neutral.extend((pl.lit(0).alias(f'score_phase_{phase}'),
+                            pl.lit(False).alias(f'phase_{phase}_active')))
+        return df.with_columns(neutral + [
+            pl.lit(0).alias('total_long_score'),
+            pl.lit(0).alias('total_short_score'),
+        ])
 
     @staticmethod
     def _join_live(df: pl.DataFrame, tier0, extras: Optional[pl.DataFrame]) -> pl.DataFrame:
@@ -193,219 +176,22 @@ class PhaseScorer:
                      (pl.col('top_venue_net').abs() >= venues.one_venue_min_usd))
         whales = pl.col('whale_net_5m').abs() >= t0.whale_net_units
         cluster = pl.col('cluster') != 0
-        # Only the rules whose events move the coin beyond its usual volatility flag an anomaly (research_tier0.py,
-        # research/tier0_thresholds.md: RVOL, whale sweeps and one-venue flow were x1.0 at every threshold); the others
-        # stay journaled as features / labels
+        # Only configured rules flag an anomaly; all other measurements remain descriptive features.
         parts = {'rvol': rvol, 'price': price, 'oi': oi, 'whales': whales, 'cluster': cluster, 'liq': cascade,
                  'venue': one_venue}
         rule = pl.lit(False)
         for name in t0.flag_rules:
             rule = rule | parts[name]
         rule = rule.fill_null(False)
-        # ML anomaly decisions are quarantined in v2.  Even if a caller passes
-        # stale model columns, raw rules remain telemetry and cannot be
-        # replaced by an unproven artifact.
-        ml = pl.lit(False)
         is_anomaly = rule.fill_null(False)
         flags = df.select(
             is_anomaly.alias('is_tier_0_anomaly'), rule.alias('rule_anomaly'), cascade.fill_null(False).alias('liq_cascade'),
             # Which condition fired (logs / debugging): one boolean column per trigger
             *[c.fill_null(False).alias(f"t0_{name}") for name, c in (
                 ('rvol', rvol), ('price', price), ('oi', oi), ('whales', whales), ('cluster', cluster),
-                ('liq', cascade), ('venue', one_venue), ('ml', ml & (pl.col('ml_ready') > 0)))],
+                ('liq', cascade), ('venue', one_venue))],
         )
         return df.hstack(flags)
-
-    def _oi_building(self) -> pl.Expr:
-        """OI rising over the last hour in the coin's own terms (z >= trend_oi_z of its 1h change, floor), else fixed."""
-        scaled = pl.max_horizontal(pl.col('oi_std') * (self.cfg.oi_short_window ** 0.5) * self.cfg.trend_oi_z,
-                                   pl.lit(self.cfg.trend_oi_floor))
-        return pl.when(pl.col('oi_std') > 0).then(pl.col('oi_change_short') >= scaled) \
-            .otherwise(pl.col('oi_change_short') >= self.cfg.dump_oi_min)
-
-    @staticmethod
-    def _points(condition: pl.Expr, weight: int) -> pl.Expr:
-        return pl.when(condition.fill_null(False)).then(weight).otherwise(0)
-
-    def _score_phase_a_accumulation(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Legacy, unreachable classifier. It must not be described as Wyckoff
-        Phase A or used by v2.
-        - Bollinger width near its lookback minimum (squeeze) (+1)
-        - Range over the window within flat_range_atr ATRs while taker SELLERS dominate its volume: the sells are
-          absorbed, price does not break down (+2)
-        - Futures OI growing over the same window while the range holds: positions built quietly (+1)
-        """
-        squeezed = pl.col('is_squeezed')
-        tight = pl.col('flat_range') <= self.cfg.flat_range_atr * pl.col('atr')
-        sells_absorbed = tight & (pl.col('flow_flat') <= -self.cfg.accumulation_flow_min)
-        oi_building = tight & (pl.col('oi_change_flat') > 0)
-
-        score = (
-            self._points(squeezed, self.sc.accumulation_weight) +
-            self._points(sells_absorbed, self.sc.cvd_rising_weight) +
-            self._points(oi_building, self.sc.oi_rising_flat_price_weight)
-        )
-        return df.with_columns(
-            score.alias('score_phase_a'),
-            (squeezed & sells_absorbed & oi_building).fill_null(False).alias('phase_a_active'),
-        )
-
-    def _score_phase_b_spring(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Legacy, unreachable classifier. It must not be described as an
-        original Wyckoff Spring implementation.
-        - The prior 20 candles form a range (high - low within spring_range_atr ATRs) that drifted sideways (net move
-          <= spring_max_drift of that span), not a downtrend channel
-        - The low pierces that range's low by at most spring_max_depth_atr ATRs and the candle closes back above it
-        - Close in the top 30% of the candle on net taker selling: the sell stops were absorbed by bids
-        Volume is not required: a quiet spring is the classic strong one; the LTF entry requires the Wyckoff "test"
-        (a pullback on lower volume, levels.pullback_volume_ok).
-        """
-        atr = pl.col('atr')
-        spring = (
-            (pl.col('prior_range') <= self.cfg.spring_range_atr * atr) &
-            (pl.col('prior_drift') <= self.cfg.spring_max_drift * pl.col('prior_range')) &
-            pl.col('pierced_recent_low') &
-            (pl.col('prior_low') - pl.col('low') <= self.cfg.spring_max_depth_atr * atr) &
-            (pl.col('close') > pl.col('prior_low')) &
-            pl.col('long_lower_wick') &
-            (pl.col('delta_ratio') < 0)
-        ).fill_null(False)
-        if not self.cfg.legacy_wyckoff_bc:
-            # replaced by strategies/wyckoff_range.py (a 1h trading range after a trend's stop): a 5-hour window is no
-            # Wyckoff range
-            spring = pl.lit(False)
-        return df.with_columns(
-            self._points(spring, self.sc.spring_weight).alias('score_phase_b'),
-            spring.alias('phase_b_active'),
-        )
-
-    def _score_phase_c_distribution(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Legacy, unreachable classifier. Price/flow divergence is an
-        observation and does not establish Wyckoff distribution.
-        - Net taker flow over the last 20 candles clearly negative (buyers <= 47.5%): price up on selling =
-          bearish CVD divergence, someone sells into strength (+2)
-        - Funding above the extreme: longs pay heavily at the top (+1)
-        - OI still rising with funding crowded (> orderflow.crowded_funding_long): leveraged longs piling in late (+1)
-        - Spot net selling over the last hour at the high: the real (unleveraged) side distributes (+1)
-        """
-        at_high = pl.col('is_local_high')
-        divergence = at_high & (pl.col('flow_divergence') < self.cfg.distribution_flow_max)
-        funding_extreme = at_high & (pl.col('predicted_funding') > self.cfg.funding_extreme_positive)
-        crowded = at_high & (pl.col('oi_change_pct') > 0) & (pl.col('predicted_funding') > CONFIG.orderflow.crowded_funding_long)
-        spot_selling = at_high & pl.col('has_spot') & (pl.col('spot_delta_1h') < 0)
-
-        score = (
-            self._points(divergence, self.sc.distribution_divergence_weight) +
-            self._points(funding_extreme, self.sc.funding_extreme_weight) +
-            self._points(crowded, self.sc.distribution_crowded_weight) +
-            self._points(spot_selling, self.sc.spot_perp_confirm_weight)
-        )
-        if not self.cfg.legacy_wyckoff_bc:
-            # a new high on net selling is a CVD divergence, not Wyckoff's UTAD (strategies/wyckoff_range.py)
-            score, divergence = pl.lit(0), pl.lit(False)
-        return df.with_columns(
-            score.alias('score_phase_c'),
-            divergence.fill_null(False).alias('phase_c_active'),
-        )
-
-    def _score_phase_d_dump(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Legacy, unreachable classifier. Price/OI expansion cannot identify new
-        shorts or an original Wyckoff phase.
-        - Close below the lower Bollinger band out of a squeeze (Bollinger's method I)
-        - Taker sells dominate the candle (delta_ratio < dump_delta_ratio)
-        - OI up at least dump_oi_min over the short window (new shorts opening, not just longs closing)
-        - Funding not already crowded short (squeeze risk)
-        Falling price with collapsing OI is long liquidation, i.e. exhaustion; that belongs to phase E.
-        A perp-led breakdown (spot not selling) is vetoed downstream (journal.veto_reason).
-        """
-        dump = (
-            (pl.col('close') < pl.col('bb_lower')) &
-            pl.col('squeezed_recently') &        # Bollinger's method I: the break out of a squeeze
-            (pl.col('delta_ratio') < self.cfg.dump_delta_ratio) &
-            self._oi_building() &
-            (pl.col('predicted_funding') > self.cfg.funding_extreme_negative)
-        ).fill_null(False)
-        return df.with_columns(
-            self._points(dump, self.sc.dump_oi_rising_weight + self.sc.dump_cvd_drop_weight).alias('score_phase_d'),
-            dump.alias('phase_d_active'),
-        )
-
-    def _score_phase_e_capitulation(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Legacy, unreachable classifier. Volume/OI changes are indirect
-        observations and do not identify forced liquidation.
-        - Volume climax (RVOL > rvol_anomaly_threshold) after a real decline (>= capitulation_min_drop over the
-          window), with OI dropping sharply over the short window: forced long liquidation (+2)
-        - Funding below the negative extreme: shorts crowded after the flush (+1)
-        - Reversal confirmation: long lower wick or buyers >= 55% of the candle (+2)
-        - Spot net buying over the last hour: spot absorbs the perp flush (+1)
-        - Long liquidations cascading (observed, not inferred from OI) (+1)
-        """
-        # A decline / an OI flush in the coin's own volatility (a 3% drop in 2.5h is rare for BTC and routine for a
-        # small cap); the fixed % thresholds only while the coin's volatility is unknown (short history)
-        # (with an absolute floor: on a near-flat coin a 0.02% dip is "3 sigma" but no capitulation)
-        drop_z = pl.max_horizontal(pl.col('ret_std') * (self.cfg.price_flat_window ** 0.5) * self.cfg.capitulation_drop_z,
-                                   pl.lit(self.cfg.capitulation_drop_floor))
-        oi_z = pl.max_horizontal(pl.col('oi_std') * (self.cfg.oi_short_window ** 0.5) * self.cfg.capitulation_oi_z,
-                                 pl.lit(self.cfg.capitulation_oi_floor))
-        declined = pl.when(pl.col('ret_std') > 0).then(pl.col('price_change_flat') <= -drop_z) \
-            .otherwise(pl.col('price_change_flat') <= -self.cfg.capitulation_min_drop)
-        flushed = pl.when(pl.col('oi_std') > 0).then(pl.col('oi_change_short') <= -oi_z) \
-            .otherwise(pl.col('oi_change_short') < self.cfg.capitulation_oi_drop)
-        climax = (pl.col('rvol') > self.cfg.rvol_anomaly_threshold) & declined & flushed
-        funding_negative = pl.col('predicted_funding') < self.cfg.funding_extreme_negative
-        confirmation = climax & (pl.col('long_lower_wick') | (pl.col('delta_ratio') >= self.cfg.capitulation_confirm_flow))
-        spot_absorbs = climax & pl.col('has_spot') & (pl.col('spot_delta_1h') > 0)
-        long_liqs = climax & pl.col('liq_cascade') & (pl.col('liq_long_5m') > pl.col('liq_short_5m'))
-
-        score = (
-            self._points(climax, self.sc.capitulation_rvol_weight) +
-            self._points(climax & funding_negative, self.sc.capitulation_funding_weight) +
-            self._points(confirmation, self.sc.capitulation_delta_flip_weight) +
-            self._points(spot_absorbs, self.sc.spot_perp_confirm_weight) +
-            self._points(long_liqs, self.sc.liquidation_weight)
-        )
-        return df.with_columns(
-            score.alias('score_phase_e'),
-            confirmation.fill_null(False).alias('phase_e_active'),
-        )
-
-    def _score_phase_f_markup(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Legacy, unreachable classifier. Price/OI expansion cannot identify new
-        longs or an original Wyckoff markup phase.
-        - Close above the upper Bollinger band out of a squeeze (Bollinger's method I: the band break counts only after
-          the bands narrowed to their lookback minimum; a tag of a wide band is not a signal)
-        - Taker buys dominate the candle (delta_ratio > markup_delta_ratio)
-        - OI up at least dump_oi_min over the short window (new longs opening, not just shorts covering)
-        - Funding not already at the long extreme (a crowded top)
-        Rising price with collapsing OI is a short squeeze, which fades; a perp-led breakout (spot not buying) is
-        vetoed downstream (journal.veto_reason).
-        """
-        markup = (
-            (pl.col('close') > pl.col('bb_upper')) &
-            pl.col('squeezed_recently') &        # Bollinger's method I: the break out of a squeeze
-            (pl.col('delta_ratio') > self.cfg.markup_delta_ratio) &
-            self._oi_building() &
-            (pl.col('predicted_funding') < self.cfg.funding_extreme_positive)
-        ).fill_null(False)
-        return df.with_columns(
-            self._points(markup, self.sc.dump_oi_rising_weight + self.sc.dump_cvd_drop_weight).alias('score_phase_f'),
-            markup.alias('phase_f_active'),
-        )
-
-    def _calculate_total_scores(self, df: pl.DataFrame) -> pl.DataFrame:
-        return df.with_columns(
-            # Bullish phases: accumulation, spring, capitulation bottom
-            (pl.col('score_phase_a') + pl.col('score_phase_b') + pl.col('score_phase_e') +
-             pl.col('score_phase_f')).alias('total_long_score'),
-            # Bearish phases: distribution, breakdown
-            (pl.col('score_phase_c') + pl.col('score_phase_d')).alias('total_short_score'),
-        )
 
     def get_latest_signal(self, scored_df: pl.DataFrame) -> Optional[Dict]:
         """Signal from the last row of a single-symbol scored frame."""
@@ -416,10 +202,7 @@ class PhaseScorer:
     def signal_from_row(self, row: Dict) -> Optional[Dict]:
         long_score = row.get('total_long_score') or 0
         short_score = row.get('total_short_score') or 0
-        threshold = self.sc.alert_threshold
-
-        # Conflicting structure (equal bullish and bearish scores) is not a setup
-        is_structured = max(long_score, short_score) >= threshold and long_score != short_score
+        is_structured = False
         is_anomaly = bool(row.get('is_tier_0_anomaly'))
         if not (is_structured or is_anomaly):
             return None
@@ -529,7 +312,7 @@ def score_closed(
     (timestamp <= closed_until[symbol], the base market's newest finalized candle). Structured phases are read
     only from closed candles: an in-progress 15m candle can still change its close, wick and delta.
     """
-    scorer = PhaseScorer()
+    scorer = MarketEventScorer()
     scored = scorer.calculate_scores(spot_all, futures_all, _tier0_frame(tier0), _extras_frame(extras))
     if scored.is_empty():
         return {}
@@ -546,7 +329,7 @@ def signals_from_rows(rows: Dict[str, Dict], tier0: Dict[str, Dict[str, float]])
     The per-scan light pass: cached closed-candle rows (structured scores) + fresh Tier-0 metrics -> signals.
     Symbols without candle history still get the Tier-0 check.
     """
-    scorer = PhaseScorer()
+    scorer = MarketEventScorer()
     tier0_df = scorer.flag_tier_0_anomaly(_tier0_frame(tier0))
     flags = dict(zip(tier0_df['symbol'].to_list(), tier0_df['is_tier_0_anomaly'].to_list()))
     cascades = dict(zip(tier0_df['symbol'].to_list(), tier0_df['liq_cascade'].to_list()))

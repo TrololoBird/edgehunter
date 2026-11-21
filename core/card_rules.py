@@ -1,12 +1,10 @@
-"""Small, deterministic primitives for the Prizrak Trade structural contract.
+"""Small deterministic helpers used while restoring and managing legacy cards.
 
-The helpers deliberately do not place orders or choose a strategy.  They make the four observable rules explicit so
-that a playbook can opt in without re-implementing wick/body, freshness, target-timeframe, or trap logic in several
-modules.  Candle rows are ``[open_time, open, high, low, close, ...]`` and must be closed bars.
+These functions do not generate setups or place orders. Candle rows are
+``[open_time, open, high, low, close, ...]`` and must be closed bars.
 """
 from __future__ import annotations
 
-import math
 from typing import Iterable, Optional, Sequence
 
 
@@ -77,56 +75,3 @@ def target_timeframe_allowed(entry_tf: str, target_tf: str) -> bool:
     """A target may be on the entry timeframe or a higher one, never on an LTF."""
     e, t = TF_MINUTES.get(str(entry_tf), 0), TF_MINUTES.get(str(target_tf), 0)
     return bool(e and t and t >= e)
-
-
-def accumulation_poc(candles: Sequence[Sequence[float]], base_lo: float, base_hi: float, atr: float,
-                     min_touches: int = 4, buckets_per_atr: int = 8) -> Optional[dict]:
-    """Build a POC only for a compact base with four boundary contacts and a later body exit.
-
-    This is intentionally a pure candidate builder.  ``base_lo``/``base_hi`` come from a strategy's detected base;
-    volume is distributed over price buckets exactly as the existing profile code does.  The returned ``fresh`` flag is
-    true for the first post-exit touch and is meant to be persisted by the caller after a reaction.
-    """
-    if len(candles) < 4 or not math.isfinite(float(atr)) or atr <= 0 or base_hi <= base_lo:
-        return None
-    width = max(atr / max(2, int(buckets_per_atr)), (base_hi - base_lo) / 32)
-    exit_i = None
-    for i, c in enumerate(candles):
-        lo, hi = _body(c)
-        if hi < base_lo or lo > base_hi:
-            exit_i = i
-            break
-    if exit_i is None:
-        return None
-    base = candles[:exit_i]
-    # Boundary contacts belong to the accumulation before the exit.  Counting post-exit bars would manufacture a
-    # four-touch base after the fact and would mark an already-reacted level as fresh.
-    touches = [c for c in base if float(c[3]) <= base_hi and float(c[2]) >= base_lo and
-               (abs(float(c[3]) - base_lo) <= width or abs(float(c[2]) - base_hi) <= width)]
-    if len(touches) < int(min_touches):
-        return None
-    n = max(1, int((base_hi - base_lo) / width) + 1)
-    vol = [0.0] * n
-    for c in base:
-        lo, hi = max(base_lo, float(c[3])), min(base_hi, float(c[2]))
-        if hi < lo:
-            continue
-        a = max(0, min(n - 1, int((lo - base_lo) / width)))
-        b = max(0, min(n - 1, int((hi - base_lo) / width)))
-        share = float(c[5] or 0.0) / (b - a + 1)
-        for k in range(a, b + 1):
-            vol[k] += share
-    if not any(vol):
-        return None
-    poc_bucket = max(range(n), key=vol.__getitem__)
-    poc = base_lo + (poc_bucket + 0.5) * width
-    post_touch = next((c for c in candles[exit_i + 1:] if float(c[3]) <= poc <= float(c[2])), None)
-    return {
-        'poc': poc,
-        'base_lo': float(base_lo),
-        'base_hi': float(base_hi),
-        'touch_count': len(touches),
-        'exit_ts': int(candles[exit_i][0]),
-        'first_touch_ts': int(post_touch[0]) if post_touch is not None else None,
-        'fresh': post_touch is None,
-    }

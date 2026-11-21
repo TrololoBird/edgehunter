@@ -1,48 +1,39 @@
-# edgehunter
+# Edgehunter
 
-`edgehunter` is a streaming crypto-market analysis and signal system for operators
-decision-support system. It produces signal cards and a dashboard. The demo
-executor talks to BingX VST only; it is not a production trading connector.
+Edgehunter is a market analysis bot with a web dashboard, durable trade journal,
+risk controls, and an optional BingX demo executor. The market data, scanner,
+position lifecycle, journal, and UI remain in the live application.
+
+The legacy strategy registry is empty; the bot currently has no admitted trade
+strategy. Restored waiting cards from older logic are expired and journaled;
+already-entered positions retain their saved exit management. Demo execution
+remains disabled. Do not enable it without a separate review of reconciliation,
+in-flight risk limits, order identity, and restart behavior.
+
+Machine-learning inference, training, serialized ML models, and ML-only
+dependencies have been removed. This checkout is intended to start with empty
+runtime history: do not copy old candle caches, signal journals, demo-trade
+databases, or scanner state into a fresh installation. The v2 runtime creates
+new files under `data/` as it runs. Tracked market-analysis defaults in `models/`
+are application inputs, not historical runtime databases.
 
 ## Development
 
-The supported runtime is Python 3.14.
+The project targets Python 3.14. Install runtime dependencies from
+`requirements.txt`; install development tools from `requirements-dev.txt`.
 
 ```bash
-python3.14 -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
 python -m pip install -r requirements.txt -c constraints.txt
-python -m pip install -r requirements-dev.txt  # optional tooling
-ruff check --select F --exclude .claude .
+python -m pip install -r requirements-dev.txt
 python -m compileall -q .
+pytest -q
 ```
 
-The repository currently carries no test suite. Runtime confidence comes from
-static checks, compilation, replay reports and live Health/journal evidence;
-historical documents may mention tests that were run before the suite was removed.
+Run the application with `python main.py` or `python main.py --no-web`. Keep
+credentials in environment variables and local-only settings in the ignored
+`config.local.toml` file.
 
-Run the scanner with `python main.py` or `python main.py --no-web`. Keep
-credentials and local overrides in `config.local.toml` or environment
-variables; this file is ignored by Git.
+## Data and demo safety
 
-## Evidence status
-
-The repository does not claim a proven trading edge. Historical replay cannot
-reconstruct all live microstructure events. Mathematical and market claims are
-tracked in [`docs/CLAIMS.md`](docs/CLAIMS.md) and must be supported by tests,
-raw event logs, or forward observations before they are treated as facts.
-
-Enable the raw WebSocket journal explicitly when collecting evidence:
-
-```bash
-export EDGEHUNTER_RAW_LOG_DIR=/var/lib/edgehunter/raw-events
-python main.py --no-web
-```
-
-The logger is disabled by default and writes compressed append-only JSONL files.
-
-## Demo execution
-
-`executor.py` requires BingX credentials when enabled and forcibly sets CCXT
-sandbox mode. Never provide production credentials to this module.
+The journal and statistics describe newly collected observations; they do not
+prove profitability. The demo executor is not a production exchange connector.

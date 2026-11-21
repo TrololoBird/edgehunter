@@ -4,7 +4,7 @@ capi.coinglass.com, keyless; verified 2026-10-16). 100 points of resting book li
 100 days, 1h = ~4 days. CoinGlass's official API needs a key; this endpoint is undocumented and may change or close
 any day, and scraping may be against their terms - research snapshots only, never a live input. ~2.7 MB per BTC call.
 
-    python tools/coinglass_heatmap.py ANIME BTC --interval 1h --out research/coinglass
+    python tools/coinglass_heatmap.py ANIME BTC --interval 1h --out data/coinglass
 
 Writes <out>/<SYMBOL>_<interval>_<YYYYmmddHHMM>.json: {"symbol", "interval", "size" (price step), "max",
 "data": [[unix_s, [[price, liquidity], ...]], ...]} exactly as served.
@@ -33,7 +33,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('coins', nargs='+')
     ap.add_argument('--interval', default='1h', help="1h / 4h / 1d (whatever the site serves)")
-    ap.add_argument('--out', default=os.path.join('research', 'coinglass'))
+    ap.add_argument('--out', default=os.path.join('data', 'coinglass'))
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     stamp, failed = time.strftime('%Y%m%d%H%M', time.gmtime()), 0

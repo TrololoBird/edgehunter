@@ -22,17 +22,22 @@ bash /opt/edgehunter/deploy/install.sh
 Скрипт ставит пакеты, синхронизацию времени (chrony — подписанные запросы к BingX требуют точных часов), swap 2 ГБ,
 Python 3.14 через uv, venv с зависимостями, фаервол (открыт только SSH) и службу systemd.
 
-Затем перенесите локальные файлы (они не в git):
+Для чистого старта не переносите старые журналы, свечи, состояние Scanner,
+выгрузки рекордера или каталоги runtime-кэша. Установленные в репозитории
+файлы `models/` содержат входные параметры аналитики и остаются частью кода.
+При необходимости перенесите только локальные настройки без секретов:
 
 ```bash
-scp config.local.toml root@SERVER:/opt/edgehunter/          # ключи демо BingX; добавьте [web] open_browser = false
-scp signals.db demo_trades.db scanner_state.json root@SERVER:/opt/edgehunter/     # журнал, демо, открытые карточки
-scp -r models root@SERVER:/opt/edgehunter/                   # модель проколов overshoot.json, секторы
+scp config.local.toml root@SERVER:/opt/edgehunter/          # локальные настройки; добавьте [web] open_browser = false
 chown -R edgehunter:edgehunter /opt/edgehunter
 systemctl start edgehunter-bot
 ```
 
-Перед копированием остановите бот на ноутбуке, чтобы журнал не писался в два места.
+Ключи BingX задаются только в `/etc/edgehunter.env`, не в TOML.
+Текущий runtime создаёт новые файлы `data/signals_v2.db`,
+`data/demo_trades_v2.db` и `data/scanner_state_v2.json` по мере работы. Не
+переименовывайте старые файлы в эти пути и не копируйте в новый запуск
+исторические свечи или сигналы.
 
 ## Работа
 
@@ -45,20 +50,25 @@ systemctl start edgehunter-bot
 | дашборд с ноутбука | `ssh -L 8765:127.0.0.1:8765 root@SERVER`, затем открыть http://127.0.0.1:8765 |
 | статистика | `cd /opt/edgehunter && sudo -u edgehunter .venv/bin/python stats.py --days 7` |
 
-Всё после install.sh одной командой: `bash /opt/edgehunter/deploy/setup_server.sh` (свежий код, версии ключевых пакетов из constraints.txt — polars 2.0.0, ccxt 4.5.90 и др., конфиг,
-публичный дашборд, запуск). Бот слушает только 127.0.0.1; снаружи дашборд открыт ПУБЛИЧНО (без логина) через Caddy по
-HTTPS на `https://<ip>.sslip.io` (`deploy/web_access.sh`). Пост в Telegram (`/api/briefing?send=1`) и `/api/debug`
-отвечают только локальным запросам (`webui._local`).
+Всё после install.sh одной командой: `bash /opt/edgehunter/deploy/setup_server.sh` (свежий код, версии ключевых пакетов из constraints.txt — polars 2.0.0, ccxt 4.5.92 и др., конфиг,
+публичный дашборд, запуск). Бот слушает только 127.0.0.1; Caddy открывает дашборд без логина по HTTPS на
+`https://<ip>.sslip.io` (`deploy/web_access.sh`). Публичные `/api/history` и `/api/demo` показывают журнал сигналов,
+цены и результаты демосделок, включая PnL в USD. Размещайте дашборд публично только если эта информация может быть
+доступна любому посетителю. `/api/coin` может запрашивать дополнительные биржевые свечи для тикера вне текущего
+списка; неограниченные повторные запросы способны расходовать общий REST-бюджет Scanner. Отправка в Telegram
+(`/api/briefing?send=1`) и `/api/debug` отвечают только локальным запросам (`webui._local`).
 
 ## Резервные копии
 
 Раз в сутки (cron от root):
 
 ```bash
-0 4 * * * sqlite3 /opt/edgehunter/signals.db ".backup /opt/edgehunter/backup/signals-$(date +\%F).db" && find /opt/edgehunter/backup -mtime +14 -delete
+0 4 * * * sqlite3 /opt/edgehunter/data/signals_v2.db ".backup /opt/edgehunter/backup/signals-v2-$(date +\%F).db" && find /opt/edgehunter/backup -mtime +14 -delete
 ```
 
-## Архивные прогоны
+## Статус стратегий и демо
 
-На VPS их можно запускать рядом с ботом (памяти хватает): `research_turtle.py`, `research_cards.py`,
-`research_maniac.py`, затем `pretrain.py` — с `nice -n 10`, чтобы не мешать боту.
+ML training/retraining and the legacy strategy research runners are not part of
+the current runtime workflow. Keep the demo executor disabled until the open
+execution safety has been separately reviewed, including reconciliation,
+in-flight risk limits, order identity, failure handling, and restart behavior.

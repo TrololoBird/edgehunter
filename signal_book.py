@@ -11,7 +11,7 @@ import math
 import re
 import logging
 import time
-from strategies.ict import fvg_setup, fvg_trigger, range_position, touch_confirm, touch_trigger
+from core.card_triggers import fvg_setup, fvg_trigger, range_position, touch_confirm, touch_trigger
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
@@ -48,13 +48,12 @@ def _resample(symbol: str, minutes, tf: int, until_ms) -> List[List[float]]:
         _SB_RESAMPLE[(symbol, tf)] = (key, bars)
     return [list(b) for b in bars]
 HOUR_MS, DAY_MS = 3_600_000, 86_400_000
-from strategies.maniac import in_session
+from core.position_rules import in_session
 
-# Legacy strategy objects are deliberately not imported into the v2 working
-# router. Their source files remain available only for forensic inspection.
-MANIAC_NAMES = frozenset()
+# No legacy Strategy object is admitted. Existing entered cards still use the
+# frozen levels and position-management rules saved with that trade.
 from strategies import PlanInput, Strategy, strategy_of
-from strategies import bias as htf_bias, confirm, profiles
+from strategies import bias as htf_bias, confirm
 
 # eng-84: methods whose exits are their own long-horizon rule (the Turtles' channel, Connors' SMA5, O'Neil's measured
 # move): no break-even / partial management
@@ -250,8 +249,6 @@ def _exit_flags(s: 'TrackedSignal') -> Dict:
         plan.update(no_tp=True, tf='15m')
     elif g.startswith('BB ') and 55 <= version_no(s.logic_version) < 85:     # eng-85: a real TP1 since
         plan.update(band_exit=True, no_tp=True, tf='15m')
-    elif g == 'PUMP START':
-        plan.update(add_half=True, tf='15m')
     elif sig.get('ch_tf'):
         plan.update(tf=sig['ch_tf'])          # cup with handle: 1h / 4h (the time exit / TTL scale with it)
     return plan
@@ -302,7 +299,7 @@ class TrackedSignal:
     confirm_checked: bool = False
     # When the card first had its 15m history and waited for the 1h history / level map
     pending_since: Optional[float] = None
-    # Turtle pyramiding: [entry price, time] of every unit (the first = the entry), at most turtle_max_units
+    # Persisted unit entries for managing positions opened by retired legacy setups.
     units: list = field(default_factory=list)
     # the signal logic the card was opened by: a card of an older one is closed at the next start (eng-36)
     logic_version: str = ''
@@ -442,7 +439,6 @@ class SignalBook:
         self.watchlist = []
         self.vetoed = []
         self._deferred, self._deferring, self._extra = [], False, []
-        self._retest_watch: Dict[int, 'TrackedSignal'] = {}     # eng-160: PUMP / DUMP START cards awaiting a retest
         self.events = []
         self.finished_now = []
         # cards of an older signal logic (restored from the state): a waiting one is re-planned by the current rules
@@ -534,7 +530,7 @@ class SignalBook:
                 self._remember_anomaly(symbol, group_key, sig, now)
 
         # Market crowd: how many coins produced a same-direction setup within the window (one market move shows up on
-        # many coins at once). A feature for the journal / stats / ML, not a filter: every confirmed setup is a card.
+        # many coins at once). Journal telemetry, not a filter.
         window = CONFIG.market.cluster_window_sec
         self._recent_setups = {k: t for k, t in self._recent_setups.items() if now - t <= window}
         crowd = {d: len({sym for (sym, dd) in self._recent_setups if dd == d}) for d in (1, -1)}
@@ -578,7 +574,6 @@ class SignalBook:
             if result is not None:
                 entries.append(result)
         self._deferred = []
-        self._retest_variants(candles_of, int(now * 1000))
         entries.extend(self._extra)          # eng-149: shadow variants (vetoed entries, journal only)
         self._extra = []
 
@@ -708,7 +703,7 @@ class SignalBook:
             plan['prizrak_body_confirmations'] = max(2, int(CONFIG.strategies.prizrak_body_confirmations))
             plan['prizrak_entry_tf'] = plan.get('tf') or '15m'
             plan['prizrak_target_tf_enforced'] = True
-            from strategies.prizrak import TF_MINUTES
+            from core.card_rules import TF_MINUTES
             requested_target = plan.get('target_tf') or plan['prizrak_entry_tf']
             if TF_MINUTES.get(str(requested_target), 0) < TF_MINUTES.get(str(plan['prizrak_entry_tf']), 0):
                 plan['target_tf'] = plan['prizrak_entry_tf']
@@ -792,9 +787,6 @@ class SignalBook:
             if o is s or o.finished or o.symbol != s.symbol or o.direction == s.direction:
                 continue
             other = self.strategy(o)
-            if mine is not None and other is not None and mine.name != other.name and \
-                    (mine.name in MANIAC_NAMES or other.name in MANIAC_NAMES):
-                continue
             o_rank = TF_RANK.get(self._tf(o), 2)
             if rank < o_rank:
                 continue
@@ -837,20 +829,6 @@ class SignalBook:
         if status in ('SL', 'TP3') or (status == 'CLOSED' and s.entered_at):
             self.events.append((s, status))
 
-    def _open_turtle_units(self, direction: int, exclude: Optional[TrackedSignal] = None) -> int:
-        """Count units of real open Turtle positions only.
-
-        ``units`` is also used by historical averaging/variant paths.  The portfolio cap is a Turtle
-        contract, so waiting cards, finished cards and non-Turtle units must not consume it.
-        """
-        return sum(len(o.units) for o in self.signals.values()
-                   if o is not exclude and o.entered_at and not o.finished and o.units
-                   and o.direction == direction and (o.plan or {}).get('turtle_n'))
-
-    def _direction_units(self, s: TrackedSignal) -> int:
-        """The open Turtle units already held in s's direction, excluding s itself."""
-        return self._open_turtle_units(s.direction, exclude=s)
-
     def _partial_1r(self, s: TrackedSignal, hi: Optional[float], lo: Optional[float]) -> None:
         """eng-105 / eng-155: partial_share of the position out once price traded +partial_r R (the demo's tp0, or a
         PARTIAL event -> executor.on_partial for trades opened without it); once per card, not for unit systems, not
@@ -886,7 +864,7 @@ class SignalBook:
         if sar and candles_of and lv.get('sl'):
             # eng-127, Bollinger's Method I: Wilder's Parabolic SAR of the plan's bars, stepped once per CLOSED bar
             # since the signal; the stop follows it (the SAR's own stop-and-reverse touch is the stop order)
-            from strategies.maniac import parabolic_sar_step
+            from core.position_rules import parabolic_sar_step
             size = int(sar['tf_min']) * MINUTE_MS
             # audit A12: as of the minute being managed (s.managed_ms = its end): a bar that closes later must not
             # move the stop that minute is judged against
@@ -971,9 +949,8 @@ class SignalBook:
 
     def _overlay_exit(self, s: TrackedSignal, c, candles_of) -> Optional[str]:
         """
-        Early exits adopted by research_overlays.py (models/exit_overlays.json), checked at each final 1m candle's
-        close: noprog_H - H hours in and the trade never traded +0.3R its way; struct - a 15m close at or below -0.5R;
-        btc_K - altcoins: BTC moved K% against the trade over the last 15 minutes. Exit at the candle's close.
+        Apply exit rules only when they were serialized into a restored legacy open position's plan. No overlay model is
+        loaded or applied to new cards. Exit at the final 1m candle's close.
         """
         overlays = (s.plan or {}).get('exit_overlays')
         lv, d = s.levels, s.direction
@@ -1143,11 +1120,10 @@ class SignalBook:
         d = s.direction
 
         if not s.activated:
-            # The first plan needs the coin's 15m history (after a start it loads in the background); a leg strategy
-            # also its 1h history and level map (loaded once the card exists)
+            # A registered card waits for its required 15m history; maps and
+            # higher-frame history arrive asynchronously after startup.
             frame = _frame_for(frames, s.symbol, strategy)
-            # eng-158: a small cap outside the universe has no 15m frame - its plan runs on the watch's minutes / ATR
-            if (frame is None or frame.height < 20) and not (s.sig or {}).get('smallcap'):
+            if frame is None or frame.height < 20:
                 s.status = 'BIAS'
                 if now - max(s.created, getattr(s, 'replanned_at', 0.0) or 0.0) > cfg.watch_ttl_sec:
                     self._finish(s, 'EXPIRED', now, f"no 15m history for {_dur(cfg.watch_ttl_sec)}")
@@ -1457,7 +1433,7 @@ class SignalBook:
         minutes = list(allm[k:])
         if close_min:
             if (s.plan or {}).get('prizrak_pp'):
-                from strategies.prizrak import body_break_since
+                from core.card_rules import body_break_since
                 bars = _resample(s.symbol, minutes, int(close_min), done)
                 return body_break_since(bars, start, invalid, -d,
                                         (s.plan or {}).get('prizrak_body_confirmations', 2))
@@ -1466,7 +1442,7 @@ class SignalBook:
                     return float(b[4])
             return None
         if (s.plan or {}).get('prizrak_pp'):
-            from strategies.prizrak import TF_MINUTES, body_break_since
+            from core.card_rules import TF_MINUTES, body_break_since
             tf = TF_MINUTES.get(str((s.plan or {}).get('prizrak_entry_tf') or '15m'), 15)
             bars = _resample(s.symbol, minutes, tf, done)
             return body_break_since(bars, start, invalid, -d,
@@ -1675,12 +1651,6 @@ class SignalBook:
             # eng-168: the eng-167 block of longs only removed - untagged longs lost nearly as much (-0.77R on 80 vs
             # -1.0R on 9) in a 13-day falling market: the side's market beta, not the filter; htf_bias is a shadow tag
             # for both sides again until it is measured in a rising market too
-        rg_state = (hb.get('coin') or {}).get('rg')
-        if rg_state:
-            from strategies import regime as rg
-            s.sig['regime2'] = rg.label(rg_state)
-            if reason is None:
-                reason = shadow_veto(s.sig, rg.verdict(rg_state, s.mode, s.direction))
         if s.mode not in htf_bias.EXEMPT and s.mode not in htf_bias.DAILY \
                 and (hb.get('coin') or {}).get('h4') == -s.direction:
             # eng-84, the owner's review of the live trades: longs bought inside a falling 4h trend (BB W, AUCTION) -
@@ -1699,29 +1669,6 @@ class SignalBook:
             elif s.mode == 'connors' and adx4 >= 35:
                 reason = 'regime_trend'
             reason = shadow_veto(s.sig, reason)
-        prof, regime_veto = profiles.select(s.mode, (confirms or {}).get('_regime'))
-        if not CONFIG.strategies.optimized_profiles:
-            prof, regime_veto = None, None      # eng-128: data-mined profiles off (no source)
-        if reason is None and regime_veto:
-            reason = shadow_veto(s.sig, regime_veto)
-        if reason is None and not prof and CONFIG.strategies.optimized_profiles:
-            for f in profiles.overlay_filters(s.mode, 'plan'):
-                if f == 'alts_with':
-                    mkt, btc = s.sig.get('mkt_4h'), s.sig.get('btc_4h')
-                    if mkt is not None and btc is not None and s.direction * (mkt - btc) <= 0:
-                        reason = shadow_veto(s.sig, 'alts_vs_btc')
-        if reason is None and prof and confirms is not None and not confirms.get('_ind') and prof.get('filters'):
-            # no indicator panel (a REST failure / no history): missing data is no veto (the project's rule)
-            logger.warning(f"Profile filters of {s.symbol} {s.group_key} skipped: no indicator panel")
-        if reason is None and prof and confirms is not None and confirms.get('_ind'):
-            # the strategy's optimized profile (research_optimize.py): its filters, measured as the research did
-            ind = confirms.get('_ind') or {}
-            flags = profiles.masks(ind, s.sig.get('volume_24h'), now_ms, s.direction, confirms.get('_btc_slope'),
-                                   None, (ind.get('1h') or {}).get('atr_high'))
-            missing_flags = [f for f in prof.get('filters') or [] if not flags.get(f)]
-            if missing_flags:
-                reason = shadow_veto(s.sig, 'profile')
-                s.veto_notes = (s.veto_notes + [f"profile: not {', '.join(missing_flags)}"])[-5:]
         of = confirms.get('orderflow') or None
         if reason:
             key = [reason, levels.get('entry'), levels.get('sl')]
@@ -1757,27 +1704,8 @@ class SignalBook:
         if getattr(self, '_deferring', False) and not (s.plan or {}).get('confirm_only'):
             self._deferred.append((s, levels, now_ms, confirms))
             return DEFERRED                 # an entry, held: the card's other entry paths stay quiet this pass
-        if prof and prof.get('pm'):
-            # the profile's position management: stop / targets now, breakeven / trail / time stop in _manage_trade
-            profiles.apply_pm(levels, prof['pm'], s.direction)
-            s.plan = {**(s.plan or {}), 'pm': dict(prof['pm']), 'profile': prof.get('status', 'candidate'),
-                      'pm_atr': confirms.get('_atr_1h'), 'pm_best': None, 'trail_after_tp1': False,
-                      'no_tp': str(prof['pm'].get('target')) == 'none' or bool((s.plan or {}).get('no_tp'))}
-        # eng-128: no 'range middle (HTF)' override of the methods' own targets (it had no source)
+        # Persisted management fields are read from the saved plan; no fitted profile is attached here.
         levels['risk0'] = abs(levels['entry'] - levels['sl'])
-        overlays = profiles.exit_overlays(s.mode, 'profile' if prof and prof.get('pm') else 'plan') \
-            if CONFIG.strategies.optimized_profiles else []
-        if overlays:
-            s.plan = {**(s.plan or {}), 'exit_overlays': overlays, 'ov_best': None}
-        if (s.plan or {}).get('add_half'):
-            # the owner's averaging: one more unit of the same size at half the way to the stop (SignalBook._manage_trade)
-            s.units = [[levels['entry'], entered_at]]
-        if (s.plan or {}).get('trail_days'):
-            # the Turtles' portfolio limit: at most turtle_max_direction_units units in one direction across all coins
-            held = self._direction_units(s)
-            if held + 1 > CONFIG.strategies.turtle_max_direction_units:
-                return self._enter(s, levels, now_ms, 'unit_limit', confirms)
-            s.units = [[levels['entry'], entered_at]]
         s.levels, s.entered_at, s.status, s.of_confirm, s.confirms = levels, entered_at, 'ENTRY', of, dict(confirms)
         if version_no(s.logic_version) >= 137:
             # audit A02: the entry minute is managed too - on the trades after the entry, not on its whole 1m range
@@ -1799,70 +1727,6 @@ class SignalBook:
         shadow.of_confirm, shadow.confirms, shadow.limit_variant = None, {}, limit
         shadow.is_benchmark_variant = name in BENCHMARK_REASONS or name.startswith('variant_')
         self._extra.append(shadow)
-
-    RETEST_SETUPS = ('PUMP START', 'DUMP START')
-    RETEST_BARS = 24            # 2h of 5m bars after the signal (the source's local window)
-
-    def _retest_variants(self, candles_of, now_ms: int) -> None:
-        """
-        eng-160 (the owner, trade geometry scenario B): the retest entry of a PUMP / DUMP START journaled beside the live
-        confirmation entry as 'variant_retest' (never traded). Every such card with a plan is watched - entered, vetoed
-        low_rr or expired alike (a variant read only on entered cards would be survivorship) - for 2h of 5m bars after
-        the signal: price comes back into H_n +- 0.25 ATR(5m) (H_n = the edge of the 2h range the move broke, pd_hn),
-        and a 5m bar closes back beyond H_n -> entry at that close with the plan's own stop / targets. A close beyond
-        H_n -+ 0.25 ATR on the wrong side breaks the structure: no retest entry.
-        """
-        for s in self.signals.values():
-            if s.group_key in self.RETEST_SETUPS and s.plan and (s.sig or {}).get('pd_hn') \
-                    and 'variant_retest' not in s.variants_done and id(s) not in self._retest_watch:
-                self._retest_watch[id(s)] = s
-        for key, s in list(self._retest_watch.items()):
-            try:
-                if self._retest_variant(s, candles_of, now_ms):
-                    self._retest_watch.pop(key, None)
-            except Exception as e:
-                logger.warning(f"Retest variant {s.symbol} {s.group_key}: {e!r}")
-                self._retest_watch.pop(key, None)
-
-    def _retest_variant(self, s: 'TrackedSignal', candles_of, now_ms: int) -> bool:
-        """True when this card's retest is settled (journaled, broken, stale or out of time)."""
-        from strategies.pd_features import FIVE_MS, bars_5m
-        sig, d = s.sig or {}, s.direction
-        hn, atr = sig.get('pd_hn'), sig.get('pd_atr5')
-        start = int(sig.get('event_ts') or 0)
-        if not hn or not atr or not start or not candles_of:
-            s.variants_done.append('variant_retest')
-            return True
-        bars = [b for b in bars_5m(list(candles_of(s.symbol))) if b[0] >= start // FIVE_MS * FIVE_MS + FIVE_MS]
-        band = 0.25 * atr
-        touched = False
-        tp1 = card_tp1(s.plan) if (s.plan or {}).get('targets') else None
-        for i, b in enumerate(bars[:self.RETEST_BARS]):
-            close_ms = int(b[0]) + FIVE_MS
-            if not touched and tp1 is not None and d * ((b[2] if d > 0 else b[3]) - tp1) >= 0:
-                s.variants_done.append('variant_retest')          # eng-163 (audit F-08): TP1 traded before any retest
-                return True
-            if d * (b[4] - (hn - d * band)) < 0:
-                s.variants_done.append('variant_retest')          # closed through the zone: the breakout failed
-                return True
-            near = b[3] if d > 0 else b[2]
-            if d * (near - (hn + d * band)) <= 0:
-                touched = True
-            if touched and d * (b[4] - hn) > 0:
-                if now_ms - close_ms > FIVE_MS + 2 * MINUTE_MS:
-                    s.variants_done.append('variant_retest')      # a stale bar (restart / gap): not journaled
-                    return True
-                levels = self._entry_levels(s.plan, float(b[4]), None, d)
-                if levels and d * (levels['entry'] - levels['sl']) > 0:
-                    levels['zone_src'] = f"retest of the 2h range edge {hn:.6g} +- 0.25 ATR(5m) (variant)"
-                    self._variant(s, 'variant_retest', levels, close_ms)
-                else:
-                    s.variants_done.append('variant_retest')
-                return True
-        if len(bars) >= self.RETEST_BARS or now_ms - start > (self.RETEST_BARS + 2) * FIVE_MS:
-            s.variants_done.append('variant_retest')              # no retest within 2h
-            return True
-        return False
 
     def _limit_variants(self, s: TrackedSignal, ltf, interval_ms: int, now_ms: int, price: float):
         """
@@ -2160,9 +2024,9 @@ class SignalBook:
         for c in candles:
             o, hi, lo = float(c[1]), float(c[2]), float(c[3])
             if d1_all and channel_at != int(c[0]) // DAY_MS:
-                from strategies.turtle import trail_level
+                from core.position_rules import turtle_trail_level
                 channel_at = int(c[0]) // DAY_MS
-                channel = trail_level([b for b in d1_all if int(b[0]) + DAY_MS <= int(c[0])], days, d)
+                channel = turtle_trail_level([b for b in d1_all if int(b[0]) + DAY_MS <= int(c[0])], days, d)
             if band_on and band_at != int(c[0]) // (4 * HOUR_MS):
                 band_at = int(c[0]) // (4 * HOUR_MS)
                 band = self.band_of(s.symbol, d, int(c[0]))
@@ -2196,7 +2060,7 @@ class SignalBook:
             plan = s.plan or {}
             if CONFIG.strategies.prizrak_trap_be and candles_of and plan.get('prizrak_pp') and not plan.get('trap_detected') \
                     and int(c[0]) + MINUTE_MS > entry_ms:
-                from strategies.prizrak import TF_MINUTES, trap_detected
+                from core.card_rules import TF_MINUTES, trap_detected
                 tf = TF_MINUTES.get(str(plan.get('prizrak_entry_tf') or plan.get('tf') or '15m'), 15)
                 full = [b for b in _resample(s.symbol, list(candles_of(s.symbol)), tf, int(c[0]) + MINUTE_MS)
                         if int(b[0]) >= entry_ms]
@@ -2252,25 +2116,6 @@ class SignalBook:
             return self._finish(s, 'TP3', now, f"TP3 {lv['tp3']:.6g} reached")
         if s.best_target:
             s.status = f"TP{s.best_target}"
-        if (s.plan or {}).get('add_half') and len(s.units) == 1:
-            add_at = lv['entry'] - d * 0.5 * (lv.get('risk0') or abs(lv['entry'] - lv['sl']))
-            if d * (price - add_at) <= 0:
-                s.units.append([add_at, now])
-                self.events.append((s, 'ADD'))
-        n = (s.plan or {}).get('turtle_n')
-        if n and s.units and len(s.units) < CONFIG.strategies.turtle_max_units and \
-                d * (price - s.units[-1][0]) >= CONFIG.strategies.turtle_add_n * n:
-            held = self._open_turtle_units(d)
-            if held < CONFIG.strategies.turtle_max_direction_units:
-                # the Turtles' pyramid: one more unit every 1/2 N in the trade's favour, the stop of ALL units moved
-                # to 2N from the newest one. Faith: the 1/2 N interval is measured from the ACTUAL fill of the previous
-                # unit (a unit that slipped moves the next one further out) - the unit is booked at the price it was
-                # added at, not at the theoretical 1/2 N step
-                add_at = price
-                s.units.append([add_at, now])
-                lv['sl'] = add_at - d * 2 * n
-                lv['sl_src'] = f"2N from unit {len(s.units)} (Turtles)"
-                self.events.append((s, 'ADD'))
         if (s.plan or {}).get('connors_exit') and self.daily_of:
             d1 = self.daily_of(s.symbol) or []
             # the daily closes since the entry: out on the first one beyond the SMA5 of the last five closes
@@ -2287,8 +2132,8 @@ class SignalBook:
                 return self._finish(s, 'CLOSED', now, f"the opposite Bollinger band {band:.6g} reached (Bollinger)")
         days = (s.plan or {}).get('trail_days')
         if days and self.daily_of:
-            from strategies.turtle import trail_level
-            level = trail_level(self.daily_of(s.symbol) or [], days, d)
+            from core.position_rules import turtle_trail_level
+            level = turtle_trail_level(self.daily_of(s.symbol) or [], days, d)
             # Faith: exited when the price went BEYOND the N-day low / high (a breakout against the position), not on
             # touching it
             if level is not None and d * (price - level) < 0:
@@ -2502,6 +2347,12 @@ class SignalBook:
                 continue
             strategy = strategy_of(s.group_key)
             if strategy is None:
+                # Old open positions keep their frozen levels and exit plan;
+                # old waiting cards are loaded only so _advance can journal
+                # their retirement without evaluating another legacy entry.
+                if s.entered_at and not s.plan:
+                    s.plan = _exit_flags(s)
+                self.signals[(s.symbol, s.group_key)] = s
                 continue
             # A card saved by an older logic without its anchor cannot be planned any more
             if not s.entered_at and strategy.anchor_type == 'level' and 'anchor_level' not in s.sig:

@@ -253,8 +253,8 @@ class DemoExecutor:
             # so reports cannot silently count rows written before the execution eligibility field existed.
             c.execute("UPDATE demo_trades SET demo_eligible = 0 WHERE demo_eligible IS NULL "
                       "AND setup IN ('OI BUILD LONG', 'OI BUILD SHORT')")
-            # scale: the Binance -> BingX price ratio on_restop / on_add convert with (1000FLOKI -> FLOKI is 0.001;
-            # without it a restored trade's new stop went out at scale 1); rows from before the column: entry_plan
+            # Binance -> BingX price ratio: 1000FLOKI -> FLOKI is 0.001; without it a restored trade's new stop went
+            # out at scale 1. Rows from before the column use entry_plan.
             c.row_factory = sqlite3.Row
             for row in c.execute("SELECT * FROM demo_trades WHERE closed_ms IS NULL AND COALESCE(quarantined, 0) = 0").fetchall():
                 trade = dict(row)
@@ -578,16 +578,6 @@ class DemoExecutor:
                 self._drop_inflight(card_id)
 
     @staticmethod
-    def regime_mult(s) -> float:
-        """eng-100: regime_against_mult when the trade runs against BTC's 7-day momentum (the market regime), else 1;
-        the TradFi contracts (gold, silver, oil) are exempt."""
-        cfg = CONFIG.exchange
-        mom = (getattr(s, 'sig', None) or {}).get('btc_mom_7d')
-        if mom is None or not mom or s.symbol.split('/')[0] in cfg.regime_exempt_bases:
-            return 1.0
-        return cfg.regime_against_mult if s.direction * mom < 0 else 1.0
-
-    @staticmethod
     def _is_stop(o: Dict) -> bool:
         t = str((o.get('info') or {}).get('type') or o.get('type') or '').upper()
         return 'STOP' in t and 'TAKE' not in t
@@ -894,15 +884,15 @@ class DemoExecutor:
                      and max(p.get('placed_ms') or 0, p.get('entered_ms') or 0) >= since), None)
 
     @staticmethod
-    def _chase(s, lv: Dict, fill_est: float, d: int, n_turtle, ratio: float) -> Optional[str]:
+    def _chase(s, lv: Dict, fill_est: float, d: int, ratio: float) -> Optional[str]:
         """eng-147: why the BingX price ran too far past the signal price for a plan without targets, else None."""
         plan = getattr(s, 'plan', None) or {}
-        unit = n_turtle or plan.get('tf_atr') or plan.get('leg_atr') or plan.get('atr')
+        unit = plan.get('tf_atr') or plan.get('leg_atr') or plan.get('atr')
         if not unit or lv.get('entry') is None:
             return None
-        k = CONFIG.executor.chase_limit_n if n_turtle else CONFIG.executor.chase_limit_atr
+        k = CONFIG.executor.chase_limit_atr
         ran = d * (fill_est - lv['entry']) / (unit * ratio)
-        return f"BingX {fill_est:.6g} {ran:.2f} {'N' if n_turtle else 'ATR'} past the signal {lv['entry']:.6g} > {k:g}" \
+        return f"BingX {fill_est:.6g} {ran:.2f} ATR past the signal {lv['entry']:.6g} > {k:g}" \
             if ran > k else None
 
     @staticmethod
@@ -1036,10 +1026,6 @@ class DemoExecutor:
               for k, v in s.levels.items()}
         # the fill is BingX's own ask (a long) / bid (a short): the trade is judged at that price, not at the plan's
         fill_est = float((quote.get('ask') if d > 0 else quote.get('bid')) or bx_last)
-        n_turtle = (getattr(s, 'plan', None) or {}).get('turtle_n')
-        if n_turtle:
-            # review V05: the Turtles' stop is 2N from the position's OWN entry - BingX's price, not Binance's
-            lv['sl'] = fill_est - d * 2 * n_turtle * ratio
         reject = None
         geometry_code = None
         risk_gate_reason = None
@@ -1061,10 +1047,8 @@ class DemoExecutor:
             reject = f"BingX {fill_est:.6g} already beyond the stop {lv['sl']:.6g}"
         # eng-113 (the owner): no invented chase cap - the size is recomputed at BingX's price (stop_dist below), so the
         # risk stays 1 R; the trade is judged by the formula alone (TP1 ahead, positive expectancy at that price)
-        elif reject is None and s.levels.get('rr_tp1') is None and self._chase(s, lv, fill_est, d, n_turtle, ratio):
-            # eng-147 (the owner): a plan without targets has no R:R to re-check, so a run past the signal price is
-            # capped: 0.5 N for the Turtles, 0.5 ATR of the working timeframe for the others
-            reject = f"chase_limit: {self._chase(s, lv, fill_est, d, n_turtle, ratio)}"
+        elif reject is None and s.levels.get('rr_tp1') is None and self._chase(s, lv, fill_est, d, ratio):
+            reject = f"chase_limit: {self._chase(s, lv, fill_est, d, ratio)}"
         elif reject is None and s.levels.get('rr_tp1') is not None and d * (lv['tp1'] - fill_est) <= 0:
             reject = f"BingX {fill_est:.6g} already beyond TP1 {lv['tp1']:.6g}"
         elif reject is None and s.levels.get('rr_tp1') is not None:
@@ -1118,16 +1102,7 @@ class DemoExecutor:
         if balance <= 0 or stop_dist <= 0:
             return
         risk_usd = balance * cfg.risk_pct / 100
-        if (s.sig or {}).get('small_cap') or (s.sig or {}).get('smallcap'):
-            # eng-99: a small cap ($1-10M a day): wider spread and slippage, the demo's thin book (1000PEPE's stop
-            # filled 1.6% beyond its price) - a fraction of the usual risk
-            risk_usd *= CONFIG.exchange.smallcap_risk_mult
-        risk_usd *= self.regime_mult(s)
-        n = (getattr(s, 'plan', None) or {}).get('turtle_n')
-        # eng-91: a Turtle unit risks risk_pct at its 2N stop like every other trade (the Turtles' 1% per N made the 2N
-        # stop cost 2%: twice any other card, and 5-7 correlated breakouts at once were 10%+ of the account)
-        # an averaging plan (one more unit at half the way to the stop) risks 1.5 units: each unit is sized so the
-        # whole position risks risk_pct
+        # Keep sizing aligned with the normalized risk unit recorded by geometry.
         risk_usd /= float(s.levels.get('risk_units') or 1.0)
         # eng-91: the round trip's costs (fees + slippage by the coin's liquidity) inside the sized distance - sized on the
         # bare stop distance a stop-out cost -1.2..-1.5R (live HBAR, ACE, TIA)
@@ -1145,14 +1120,6 @@ class DemoExecutor:
             while leverage > 1 and 1.0 / leverage <= 1.2 * frac:
                 leverage -= 1
         qty = min(risk_usd / (stop_dist + fee), balance * leverage / lv['entry'], cfg.max_notional_usd / lv['entry'])
-        if n:
-            # eng-55: the full pyramid (turtle_max_units units) must fit the notional cap - a smaller unit (a lower risk
-            # per N, the same for every unit) instead of a first unit of full size and the rest cut off
-            fit = cfg.max_notional_usd / (lv['entry'] * CONFIG.strategies.turtle_max_units)
-            if qty > fit:
-                logger.info(f"Demo: {symbol} Turtle unit {qty:.6g} -> {fit:.6g} so {CONFIG.strategies.turtle_max_units} "
-                            f"units fit ${cfg.max_notional_usd:,.0f} (risk at the stop {cfg.risk_pct * fit / qty:.2f}%)")
-                qty = fit
         qty = float(ex.amount_to_precision(symbol, qty))
         min_qty = ((ex.markets[symbol].get('limits') or {}).get('amount') or {}).get('min') or 0
         if qty <= 0 or qty < min_qty:
@@ -1312,7 +1279,7 @@ class DemoExecutor:
             return False
         from signal_book import ict_gated
         if ict_gated(s.mode, s.group_key):
-            from strategies.maniac import in_session
+            from core.position_rules import in_session
             return in_session(int(time.time() * 1000), tuple(CONFIG.strategies.smt_session))
         return True
 
@@ -1414,9 +1381,6 @@ class DemoExecutor:
             self.pending[key] = {'skip': True, 'reason': 'no balance / stop'}
             return
         risk_usd = balance * cfg.risk_pct / 100 / float(levels.get('risk_units') or 1.0)
-        if (s.sig or {}).get('small_cap') or (s.sig or {}).get('smallcap'):
-            risk_usd *= CONFIG.exchange.smallcap_risk_mult          # eng-99
-        risk_usd *= self.regime_mult(s)                             # eng-100
         from strategies.geometry import cost_of
         fee = cost_of(lv['entry'], (s.sig or {}).get('volume_24h'), s.symbol)         # eng-91: costs inside the sized distance
         qty = min(risk_usd / (stop_dist + fee), balance * cfg.max_leverage / lv['entry'], cfg.max_notional_usd / lv['entry'])
@@ -2098,112 +2062,6 @@ class DemoExecutor:
                 logger.info(f"Demo PARTIAL {symbol}: {done}")
             except Exception as e:
                 logger.warning(f"Demo partial {s.symbol}: {e!r}")
-
-    async def on_add(self, s) -> None:
-        """A Turtle unit added on the card: the same quantity again at market, the stop of the whole position moved."""
-        if not self.enabled or not s.entered_at:
-            return
-        card_id = f"{s.symbol}|{s.group_key}|{int(s.entered_at)}"
-        if self.open.get(card_id) is None:
-            return
-        async with self._coin_lock(s.symbol):
-            # audit C01: re-read under the lock - a close that ran while this task waited removed the trade, and an
-            # add on the stale object opened a new, unowned position
-            trade = self.open.get(card_id)
-            if trade is None or card_id in getattr(self, '_finished_cards', ()):
-                return
-            try:
-                ex = await self._exchange()
-                symbol, d = trade['symbol'], trade['direction']
-                # after a restart the unit is the position over the units it already holds
-                unit = float(trade.get('unit_qty') or float(trade['qty']) / max(1, len(s.units) - 1))
-                # audit B01: the add is confirmed by the exchange's own position (size and average price), never by the
-                # requested unit; a lost reply is an UNKNOWN outcome resolved by the position, not a 'not filled'
-                import ccxt
-                import uuid
-                before, before_px = await self._position_of(symbol, d, strict=True)
-                cid = f"pb{uuid.uuid4().hex[:24]}"
-                try:
-                    order = await self._demo_create_order(ex, symbol, 'market', 'buy' if d > 0 else 'sell', unit, None,
-                                                  {'clientOrderId': cid})
-                except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as e:
-                    logger.warning(f"Demo ADD {symbol}: outcome unknown ({e!r}): resolving by position")
-                    order = {}
-                    await asyncio.sleep(4)
-                after = after_px = None
-                for wait in (0, 3, 6, 10, 20, 30):     # BingX's position snapshot lags the fill by a few seconds
-                    await asyncio.sleep(wait)
-                    try:
-                        after, after_px = await self._position_of(symbol, d, strict=True)
-                    except Exception as e:
-                        logger.warning(f"Demo ADD {symbol}: position unreadable ({e!r}), retrying")
-                        continue
-                    if after - before > 0:
-                        break
-                if after is None:
-                    # audit V01: the add went out and the position stayed unreadable - the outcome is UNKNOWN. The
-                    # largest position it can be (before + the unit) gets the stop at once (reduce-only: a larger stop
-                    # closes no more than there is); _dedupe_stops re-reads the real size, books it and resizes the stop
-                    worst = before + unit
-                    self.alert(f"⚠️ Демо {symbol}: исход добора неизвестен (позиция не читается), стоп поставлен на "
-                               f"максимально возможный объём {worst:g}")
-                    trade['add_unknown'] = True
-                    try:
-                        new = await self._place_stop(symbol, d, worst, float(trade['sl']))
-                        self._record_stop(trade, new, float(trade['sl']))
-                        await self._cancel_orders(symbol, keep=new.get('id'), stops_only=True)
-                    except Exception as e:
-                        errors.report('executor.on_add', e, f"Demo protective stop after an unknown add {symbol}")
-                    return
-                added = after - before
-                if added <= 0:
-                    logger.warning(f"Demo ADD {symbol}: no growth of the position ({before} -> {after}): not added")
-                    self.alert(f"⚠️ Демо {symbol}: добор не подтверждён позицией ({before} → {after}), стоп сверит проверка покрытия")
-                    return
-                if after_px and before_px and added > 0:
-                    fill = (after_px * after - before_px * before) / added   # the add's own average price
-                else:
-                    fill = float(order.get('average') or order.get('price') or 0) or float(s.last_price)
-                total = after
-                if abs(added - unit) > 1e-9 * max(1.0, unit):
-                    logger.warning(f"Demo ADD {symbol}: filled {added} of the requested {unit}")
-                trade['entry_fill'] = after_px or (float(trade['entry_fill']) * float(trade['qty']) + fill * added) / total
-                trade['qty'], trade['unit_qty'] = total, unit
-                # BingX's price ratio to Binance (contract scale x basis) lives in memory only: after a restart it is
-                # the BingX plan entry over the card's Binance entry (1.0 put a 1000-unit contract's stop 1000x off)
-                scale = float(trade.get('scale') or 0.0)
-                if not scale and trade.get('entry_plan') and s.levels.get('entry'):
-                    scale = float(trade['entry_plan']) / float(s.levels['entry'])
-                    trade['scale'] = scale
-                scale = scale or 1.0
-                # eng-85: the whole position's stop first; only then the old orders go (the cancel-all first left the
-                # grown position without any stop when the new one failed)
-                try:
-                    new = await self._place_stop(symbol, d, total, s.levels['sl'] * scale)
-                except Exception as e:
-                    logger.warning(f"Demo ADD {symbol}: stop for {total} not placed ({e!r}): closed at market")
-                    self.alert(f"⛔ Демо {symbol}: стоп после добора не поставлен, закрыта рынком")
-                    await self._close(trade, 'NO_STOP', None)
-                    return
-                self._record_stop(trade, new, s.levels['sl'] * scale)
-                await self._cancel_orders(symbol, keep=new.get('id'))
-                trade['sl'] = s.levels['sl'] * scale
-                if not ((getattr(s, 'plan', None) or {}).get('no_tp')):
-                    # an averaging add (pump strategies): the three take-profits again, for the whole position
-                    for k in (1, 2, 3):
-                        trade[f'tp{k}'] = s.levels[f'tp{k}'] * scale
-                    third = float(ex.amount_to_precision(symbol, total / 3))
-                    await self._place_tps(trade, zip((1, 2, 3), (third, third,
-                                                                 float(ex.amount_to_precision(symbol, total - 2 * third)))))
-                with self._db() as c:
-                    c.execute("UPDATE demo_trades SET qty = ?, entry_fill = ?, sl = ?, n_units = ?, units = 1 WHERE id = ?",
-                              (total, trade['entry_fill'], s.levels['sl'] * scale, len(s.units), trade['id']))
-                trade['n_units'] = len(s.units)
-                trade['units'] = 1
-                logger.info(f"Demo ADD {symbol} unit {len(s.units)}: +{added} @ {fill:.6g}, position {total}, "
-                            f"stop {s.levels['sl'] * scale:.6g}")
-            except Exception as e:
-                logger.warning(f"Demo add-unit failed for {trade['symbol']}: {e!r}")
 
     async def on_finish(self, s) -> None:
         if not self.enabled:

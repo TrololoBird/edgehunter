@@ -2,9 +2,10 @@
 # Everything after install.sh in one go (run as root on the VPS):   bash /opt/edgehunter/deploy/setup_server.sh
 #  - the latest code of the checked-out branch, core packages pinned by constraints.txt (the versions the bot runs with)
 #  - the dashboard public over HTTPS (deploy/web_access.sh)
-#  - config.local.toml: [web] open_browser = false; merged with config.from_laptop.toml when you copied it
-#    (BingX demo keys, Telegram token / channel) - signals.db / demo_trades.db / scanner_state.json / models are used
-#    as they are when present
+#  - config.local.toml: [web] open_browser = false (local settings only;
+#    BingX credentials belong in /etc/edgehunter.env)
+#  - a fresh installation starts with empty v2 journals and scanner state;
+#    this script does not migrate or purge old runtime files
 #  - the service started (and restarted when it already ran)
 set -euo pipefail
 APP=/opt/edgehunter
@@ -16,12 +17,6 @@ sudo -u edgehunter "$APP/.venv/bin/python" -m pip install -q -r "$APP/requiremen
 
 CFG="$APP/config.local.toml"
 touch "$CFG"
-if [ -f "$APP/config.from_laptop.toml" ]; then
-  # the laptop's settings first; the server's [web] section is written below once
-  grep -v '^open_browser' "$APP/config.from_laptop.toml" > "$CFG.new"
-  mv "$CFG.new" "$CFG"
-  rm "$APP/config.from_laptop.toml"
-fi
 if grep -q '^\[web\]' "$CFG"; then
   grep -q '^open_browser' "$CFG" || sed -i '/^\[web\]/a open_browser = false' "$CFG"
 else

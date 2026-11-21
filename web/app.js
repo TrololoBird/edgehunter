@@ -177,7 +177,6 @@ const ANOMALY_TIP = {
   'LIQ CASCADE': 'каскад ликвидаций', 'OI SURGE': 'резкий рост открытого интереса', 'OI FLUSH': 'резкое закрытие позиций',
   'IMPULSE UP': 'импульс вверх с ростом OI', 'IMPULSE DOWN': 'импульс вниз с ростом OI',
   'IMPULSE UNCONFIRMED': 'импульс без подтверждения OI/потока', 'ONE-VENUE': 'поток почти целиком с одной биржи',
-  'UNUSUAL': 'ML: редкое сочетание факторов',
 };
 function reasonRu(r) {
   if (!r) return '';
@@ -219,9 +218,11 @@ const KIND_COLORS = {
 // ICT zones by family (the timeframe is the suffix): order blocks orange, FVGs teal, breakers violet, BPR gold
 const ICT_COLORS = { ob: '#ff8c42', fvg: '#2ec4b6', breaker: '#a06cd5', bpr: '#e9c46a' };
 const ICT_NAMES = { ob: 'ордерблок', fvg: 'FVG', breaker: 'breaker', bpr: 'BPR (наложение FVG)' };
+const LAYER_NAMES = { structure: 'структура', volume: 'объём', orderbook: 'стакан', observed_events: 'события',
+  external_estimates: 'внешние оценки', model: 'модель', unclassified: 'без слоя' };
 const KIND_NAMES = {
   equal: 'равные хаи/лои (стопы)', pdhl: 'хай/лоу дня', poc: 'POC', va: 'value area', hvn: 'узел объёма', lvn: 'провал объёма (LVN)',
-  book: 'ликвидность стакана (стояла ≥10м)', liq_est: 'ликвидации (оценка)', liq_hit: 'наблюдаемые ликвидации (публичный поток неполный)', swing_1h: 'свинг 1h', swing_15m: 'свинг 15m',
+  book: 'устойчивая полоса стакана', liq_est: 'ликвидации (модельная оценка)', liq_hit: 'наблюдаемые ликвидационные события', swing_1h: 'свинг 1h', swing_15m: 'свинг 15m',
   swing_1d: 'свинг дня', wall: 'стена стакана', vwap: 'VWAP', fib: 'Фибоначчи', range: 'край диапазона', liq_hl: 'ликвидации крупных счетов HL',
   round: 'круглое число', open: 'открытие дня / недели', htf: 'старший ТФ',
 };
@@ -288,8 +289,7 @@ function renderHeader() {
   const m = S.market || {};
   let html = '';
   for (const [k, v] of Object.entries(m)) html += `<span><b>${esc(k)}</b>${fp(v.price)} <span title="изменение за 5 минут">5м ${pct(v.change_5m)}</span></span>`;
-  const ml = S.ml || {};
-  if (ml.regime) html += `<span><b>режим</b><span class="${ml.regime.startsWith('up') ? 'up' : ml.regime.startsWith('down') ? 'down' : ''}">${esc(ml.regime)}</span></span>`;
+  if (S.regime) html += `<span><b>режим</b><span>${esc(S.regime)}</span></span>`;
   const NEWS = { binance_delist: ['делистинг Binance', 'down'], binance_listing: ['листинг Binance', 'up'],
     upbit_delist: ['делистинг Upbit', 'down'], upbit_warning: ['предупреждение Upbit', 'down'], upbit_listing: ['листинг Upbit KRW', 'up'], upbit_unwarn: ['Upbit снял предупреждение', 'up'] };
   const news = (S.news || []).filter(n => n.risk || nowSec() - n.ts < 172800);
@@ -506,35 +506,6 @@ async function renderAnom() {
     ], h, { empty: 'Нет аномалий за период.' });
 }
 
-// Small-cap pumps / dumps of the last 48h and their first pullback (pumps.py; research/pumps*.md)
-function pumpsHtml() {
-  const rows = (S.pumps || []).filter(matches);
-  const st = rows.length ? rows[0].stats : null;
-  return `<h3>Пампы и дампы щитков за 48ч <small>информационный monitor-only контур, не торговый сигнал; вне топ-30 по объёму; +15% (−15%) за ≤6ч на объёме ×3; первый откат 38.2–61.8%</small></h3>` +
-    table('pumps', [
-      { k: 'Монета', v: r => `<b>${esc(r.name)}</b> ${r.kind === 'pump' ? 'памп' : 'дамп'}`, s: r => r.name },
-      { k: 'Когда', v: r => clock(r.event_ts), s: r => r.event_ts },
-      { k: 'Ход', v: r => pct(r.direction * r.move), s: r => r.move, num: true },
-      { k: 'База → пик', v: r => `${fp(r.base)} → ${fp(r.peak)}` },
-      { k: 'Зона отката', v: r => r.zone ? `${fp(r.zone[0])} – ${fp(r.zone[1])}` : '—' },
-      { k: 'Состояние', v: r => esc(r.state) + (r.levels ? ` · ${r.trade_dir > 0 ? 'лонг' : 'шорт'} ${fp(r.levels.entry)}, стоп ${fp(r.levels.stop)}, цели ${fp(r.levels.tp1)} / ${fp(r.levels.tp2)}` : ''), wrap: true },
-      { k: 'История правила', v: r => r.stats ? `${esc(r.stats.label)}: ${esc(r.stats.verdict)}, ${esc(r.stats.r)}, цель ${esc(r.stats.hit)}` : '—', wrap: true },
-    ], rows, { empty: 'Пампов и дампов щитков за 48ч нет.' });
-}
-
-// Per-strategy coin pools (pools.py): which coins each strategy trades, and the ones excluded by their results
-function poolsHtml() {
-  const p = S.pools;
-  if (!p || !p.updated) return '<h3>Пулы монет стратегий</h3><div class="hint">Строятся (через ~2 минуты после старта, затем раз в час).</div>';
-  const rows = Object.entries(p.pools).map(([k, v]) => ({ k, coins: v, excl: p.excluded[k] || {} }));
-  return `<h3>Пулы монет стратегий <small>каждая стратегия торгует только свои монеты; обновлено ${ago(nowSec() - p.updated)} назад</small></h3>` +
-    table('pools', [
-      { k: 'Стратегия', v: r => esc((FAMILY[r.k] || [r.k])[0]), s: r => r.k },
-      { k: 'Монеты', v: r => r.coins.map(c => `${esc(c)} <span class="src">${esc((p.classes[c] || {}).sector || '')}</span>`).join(', '), wrap: true },
-      { k: 'Исключены по истории', v: r => Object.entries(r.excl).map(([c, x]) => `${esc(c)} (${x.blocks} 4ч-блоков, доказанный минус, ${x.r > 0 ? '+' : ''}${x.r}R)`).join(', ') || '—', wrap: true },
-    ], rows, { empty: 'Нет пулов.' });
-}
-
 function renderForming() {
   const f = (S.forming || []).filter(matches), v = (S.vetoed || []).filter(matches);
   return `<div class="toolbar">${filterBox()}</div>
@@ -546,7 +517,6 @@ function renderForming() {
       { k: 'Покупатели', v: r => r.sig.delta_ratio === null ? '—' : ((1 + r.sig.delta_ratio) / 2 * 100).toFixed(0) + '%', s: r => r.sig.delta_ratio, num: true },
       { k: 'Контекст', v: r => esc((r.why || []).join(' · ')), wrap: true },
     ], f, { empty: 'Ничего не формируется.' }) +
-    pumpsHtml() + poolsHtml() +
     `<h3>Отсеяны на этом скане <small>сетапы, которые не стали карточками</small></h3>` +
     table('vetoed', [
       { k: 'Монета', v: r => `<b>${esc(r.name)}</b>`, s: r => r.name },
@@ -608,14 +578,6 @@ function renderHealth() {
   const stateLabel = {CONNECTED: 'connected', DISCONNECTED: 'disconnected', NOT_CONFIGURED: 'not configured', STALE: 'stale', UNKNOWN: 'unknown'};
   const boxes = Object.entries(v).sort().map(([name, st]) => { const state = st.health_state || 'UNKNOWN'; const good = state === 'CONNECTED' || state === 'NOT_CONFIGURED'; return `<div class="box"><h4>${esc(name)} ${good ? '<span class="pill good">' : '<span class="pill bad">'}${esc(stateLabel[state] || state)}</span></h4>
     <div class="kv">${Object.entries(st).map(([k, x]) => `<span>${esc(k)}</span><span class="mono">${typeof x === 'number' ? (Math.abs(x) >= 1000 ? usd(x) : +x.toFixed(2)) : esc(x && typeof x === 'object' ? JSON.stringify(x) : x)}</span>`).join('')}</div></div>`; }).join('');
-  const ml = S.ml || {};
-  const mlPanel = ml.ml_runtime === 'removed'
-    ? '<span>ML</span><span>отключено в v2: нет допущенной модели и контура inference</span>'
-    : `<span>режим</span><span>${esc(ml.regime || '—')}</span>
-      <span>модель аномалий</span><span>${ml.anomaly_ready ? 'обучена ' + Math.round(ml.anomaly_age_min) + 'м назад' : 'копит ' + ml.anomaly_samples + ' сэмплов'}</span>
-      <span>P(edge)</span><span>${ml.p_n} размеченных${ml.p_mature ? '' : ' (показ с 300)'}${ml.p_accuracy ? ', точность ' + (ml.p_accuracy * 100).toFixed(0) + '%' : ''}</span>
-      <span>режимы</span><span>${ml.regime_candles} свечей${ml.regime_age_h != null ? ', модель ' + ml.regime_age_h.toFixed(1) + 'ч' : ''}</span>
-      <span>предобучение</span><span>${ml.pretrained_rows ? ml.pretrained_rows + ' строк, ' + ml.pretrained_coins + ' монет, ' + esc(ml.pretrained_span) + ' (' + ml.pretrained_age_d.toFixed(1) + 'д назад)' : 'нет'}${ml.pretrain_running ? ' · <span class="warn">идёт обучение</span>' : ''}</span>`;
   const history = (S.data_quality || {}).candle_history || {};
   const klines = (S.data_quality || {}).kline_stream || {};
   const hstate = Object.entries(history.states || {}).map(([k, n]) => `${esc(k)}: ${n}`).join(' · ') || 'нет оценки';
@@ -627,7 +589,6 @@ function renderHealth() {
       <span>скан</span><span class="mono">${S.timing.scan.toFixed(2)}с ${spark('scan', 'var(--violet)')}</span><span>тяжёлый проход</span><span class="mono">${S.timing.heavy.toFixed(2)}с ${spark('heavy', 'var(--orange)')}</span>
       <span>монет</span><span class="mono">${S.symbols}</span><span>стаканов</span><span class="mono">${S.hot}</span>
       <span>логика</span><span class="mono">${esc(S.logic_version)}</span></div></div>
-    <div class="box"><h4>ML</h4><div class="kv">${mlPanel}</div></div>
   </div><h3>История свечей Binance</h3><div class="box"><div class="kv">
     <span>состояния</span><span>${hstate}</span><span>символов оценено / ожидается</span><span>${Number(history.symbols_assessed || 0)} / ${Number(history.symbols_expected || 0)}</span>
     <span>WS-свечи: валидные / отклонённые</span><span>${Number(klines.events_valid || 0)} / ${Number(klines.events_rejected || 0)}</span>
@@ -887,22 +848,24 @@ async function loadCoin(fit = false) {
 }
 
 // The two-sided scenario card (scenarios.py): the reaction zone, resistances above, supports below, a long
-// (breakout and retest) and a short (rejection) plan; the probability is the trained model's only when it beat the
-// geometric baseline out of sample (the source is shown).
+// (breakout and retest) and a short (rejection) plan. The geometric distance ratio is a baseline, not a calibrated
+// probability of either target being reached.
 function htfLine(h) {
   if (!h || h.trend_w === undefined) return '<div class="hint">Старший диапазон (день / неделя) ещё грузится.</div>';
   const t = h.trend_w > 0.5 ? 'вверх' : h.trend_w < -0.5 ? 'вниз' : 'боковик';
   return `<div class="hint">Неделя: тренд ${t} (EMA20 недель ${h.trend_w > 0 ? '+' : ''}${h.trend_w.toFixed(1)}% за 4 недели) · цена в ${Math.round(h.range_pos_30d * 100)}% 30-дневного диапазона</div>`;
 }
 
-function statsLine(st) {
-  if (!st) return '';
-  return '<div class="hint">История триггеров (архив, 478 монет, 2024–2026): ' + Object.values(st).map(x =>
-    `${esc(x.label)} — цель ${Math.round(x.hit * 100)}% при геометрии ${Math.round(x.geo * 100)}%, ${x.r > 0 ? '+' : ''}${x.r.toFixed(2)}R`).join(' · ') + '</div>';
-}
-
 function scenarioHtml(s, price, quality) {
   if (!s) return `<h3>Сценарии</h3><div class="hint">Нет сценария: ${esc(quality?.scenario_reason || 'обязательная история не подтверждена')}.</div>`;
+  if (s.price_state === 'in_air') {
+    const nearest = (z, d) => z ? `${fp(z.lo)}–${fp(z.hi)} (${d == null ? '—' : d.toFixed(2) + ' ATR'})` : 'в данных не найден';
+    return `<h3>Сценарии <small>1h, ATR 1h ${fp(s.atr_1h)}</small></h3>
+      <div class="hint">Цена в воздухе: в пределах 0,5 ATR нет уровня из структуры или объёмного профиля.</div>
+      <div class="kv"><span>ближайший уровень сверху</span><span>${nearest(s.nearest_above, s.distance_above_atr)}</span>
+      <span>ближайший уровень снизу</span><span>${nearest(s.nearest_below, s.distance_below_atr)}</span></div>
+      <div class="hint">Карточка не строит гипотетические вход, стоп и цели без ближайшего уровня.</div>`;
+  }
   const zone = (z, name, hint) => `<span>${name}</span><span>${fp(z.lo)} – ${fp(z.hi)} ${pct(z.price / price - 1)} <span class="src">${esc(hint || z.label)}</span></span>`;
   const names = ['локальное сопротивление', 'сопротивление', 'глобальное сопротивление'];
   let rows = s.above.slice().reverse().map((z, i, a) => zone(z, names[a.length - 1 - i])).join('');
@@ -918,10 +881,7 @@ function scenarioHtml(s, price, quality) {
   const num = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : (v > 0 ? '+' : '') + v.toFixed(d);
   const macro = m.us10y != null ? `<div class="hint">Макро (FRED, дневные, с задержкой в день): US10Y ${m.us10y.toFixed(2)}% (${num(m.us10y_5d_bp, 0)} б.п. за 5 дней) ·
     доллар ${m.dxy != null ? m.dxy.toFixed(1) : '—'} (${num(m.dxy_5d)}%) · Brent ${m.brent != null ? m.brent.toFixed(1) : '—'} (${num(m.brent_5d)}%)</div>` : '';
-  const geoSource = String(s.p_source || '').startsWith('геометрия');
-  const probabilityLabel = geoSource
-    ? 'Геометрический baseline расстояний до уровней (не откалиброванная рыночная вероятность)'
-    : 'Оценка первого касания по модели';
+  const probabilityLabel = 'Геометрический baseline расстояний до уровней (не откалиброванная вероятность)';
   const qualityHint = s.data_quality?.state === 'VALID_PARTIAL'
     ? `<div class="hint">Частичный контекст сценария; отсутствуют: ${esc((s.data_quality.missing_optional_context || []).join(', ') || '—')}.</div>` : '';
   return `<h3>Сценарии <small>1h, ATR 1h ${fp(s.atr_1h)}</small></h3>${macro}${qualityHint}
@@ -929,8 +889,8 @@ function scenarioHtml(s, price, quality) {
     <div class="hint">${probabilityLabel}: <b>${Math.round(pu * 100)}%</b>
       (вниз первой: ${Math.round((1 - pu) * 100)}%) — ${esc(s.p_source)}</div>${warn}
     ${plan(s.long, 'ЛОНГ', 'scen-long')}${plan(s.short, 'ШОРТ', 'scen-short')}
-    ${htfLine(s.htf)}${statsLine(s.trigger_stats)}
-    <div class="hint">Сценарий — механические правила по уровням, не рекомендация; проверка: research/scenario_model.md, research/level_triggers.md.</div>`;
+    ${htfLine(s.htf)}
+    <div class="hint">Сценарий показывает условные уровни и геометрический baseline, а не прогноз или сигнал.</div>`;
 }
 
 // 4h / 1d candles from the 1h history (UTC-aligned buckets, like the exchange's): [ts, o, h, l, c, ...]
@@ -982,7 +942,9 @@ function zoneTip(param) {
   const price = series.coordinateToPrice(param.point.y);
   const z = price === null ? null : (coinData.zones || []).find(z => price >= z.lo && price <= z.hi);
   if (!z) { tip.hidden = true; return; }
-  tip.innerHTML = `<b>${fp(z.lo)} – ${fp(z.hi)}</b> · сила ${z.strength ?? '—'}<br>${(z.kinds || []).map(k => esc(kindName(k))).join(', ')}`;
+  const layers = Object.entries(z.layer_scores || {}).map(([k, v]) => `${LAYER_NAMES[k] || k}: ${v}`).join(' · ');
+  const records = (z.records || []).map(r => `${esc(r.type)}${r.timeframe ? ' ' + esc(r.timeframe) : ''} · ${esc(r.status)}`).join('<br>');
+  tip.innerHTML = `<b>${fp(z.lo)} – ${fp(z.hi)}</b><br>${esc(layers || 'нет оценки по слоям')}<br>${records || (z.kinds || []).map(k => esc(kindName(k))).join(', ')}`;
   tip.hidden = false;
   const box = $('#chart');
   tip.style.left = Math.max(4, Math.min(param.point.x + 14, box.clientWidth - 224)) + 'px';
@@ -1023,28 +985,33 @@ function drawCoin(fit) {
     return r < 0 ? null : r;
   };
   const allLv = $('#lv-all') && $('#lv-all').checked;
+  const evidence = z => {
+    const s = z.layer_scores || {};
+    const values = ['structure', 'volume', 'orderbook', 'observed_events', 'external_estimates'].map(k => Number(s[k] || 0));
+    return Object.keys(s).length ? Math.max(...values) : Number(z.strength || 0);
+  };
   let hiP = -Infinity, loP = Infinity;
   for (const b of bars) { if (b.high > hiP) hiP = b.high; if (b.low < loP) loP = b.low; }
   const pad = (hiP - loP) * 0.5, px = d.price || (bars.length ? bars[bars.length - 1].close : 0);
   const perSide = allLv ? 12 : 4;
   const cand = (d.zones || []).filter(z => { const r = zoneRank(z); return r === null || r >= chartRank; })
-    .filter(z => allLv || z.strength >= 2)
+    .filter(z => allLv || evidence(z) >= 1)
     .filter(z => !bars.length || (z.hi >= loP - pad && z.lo <= hiP + pad));
   const pick = side => cand.filter(z => side > 0 ? z.lo > px : z.hi < px)
-    .sort((a, b) => b.strength - a.strength).slice(0, perSide);
-  const around = cand.filter(z => z.lo <= px && z.hi >= px).sort((a, b) => b.strength - a.strength).slice(0, 1);
+    .sort((a, b) => evidence(b) - evidence(a)).slice(0, perSide);
+  const around = cand.filter(z => z.lo <= px && z.hi >= px).sort((a, b) => evidence(b) - evidence(a)).slice(0, 1);
   const zones = [...pick(1), ...around, ...pick(-1)];
   const usedKinds = new Set();
   shownZones = [];
   for (const z of zones) {
     const kind = z.kinds[0]; usedKinds.add(kind);
-    const strong = z.strength >= 2;
+    const score = evidence(z), strong = score >= 2;
     if (z.hi > z.lo) {
       // a box: the price tag on the axis only (the line itself would cut through the box)
       shownZones.push(z);
       priceLines.push(series.createPriceLine({ price: z.price, color: kindColor(kind), lineVisible: false,
         axisLabelVisible: strong, title: strong ? z.label.split(' · ')[0] : '' }));
-    } else line(z.price, kindColor(kind), strong ? z.label.split(' · ')[0] : '', strong ? 0 : 2, z.strength >= 4 ? 2 : 1, strong);
+    } else line(z.price, kindColor(kind), strong ? z.label.split(' · ')[0] : '', strong ? 0 : 2, score >= 4 ? 2 : 1, strong);
   }
   // order-book densities that stayed and price has not reached yet (webui.untaken_densities)
   const dens = (d.densities || []).slice().sort((a, b) => b.usd - a.usd);
@@ -1112,7 +1079,10 @@ function drawCoin(fit) {
   }
   if (!card && d.scenario) {
     const s = d.scenario;
-    line(s.reaction.hi, '#4a8cff', 'реакция', 2, 2); line(s.reaction.lo, '#4a8cff', '', 2, 2, false);
+    if (s.reaction) {
+      line(s.reaction.hi, '#4a8cff', 'уровень сценария', 2, 2);
+      line(s.reaction.lo, '#4a8cff', '', 2, 2, false);
+    }
     s.above.forEach((z, i) => line(z.lo, '#ff5c5c', ['лок. сопр.', 'сопр.', 'глоб. сопр.'][i], 0, 2));
     s.below.forEach((z, i) => line(z.hi, '#2ecc71', ['поддержка', 'ключ. поддержка'][i], 0, 2));
   }
@@ -1194,11 +1164,13 @@ function drawCoin(fit) {
   const levelHint = lq.level_details?.state === 'VALID_PARTIAL'
     ? ` · частично: ${esc((lq.level_details.missing_optional_timeframes || []).join(', '))}; 4h ${esc(lq.level_details.four_hour_source || '—')}; профиль ${esc(lq.level_details.volume_profile_source || '—')}`
     : lq.levels === 'UNAVAILABLE' ? ' · история уровней не подтверждена' : '';
-  body += `<h3>Карта уровней <small>ближайшие к цене; сила = сумма весов источников${levelHint}</small></h3>` +
+  body += `<h3>Карта уровней <small>источники и их слои${levelHint}</small></h3>` +
     table('zones', [
       { k: 'Цена', v: z => fp(z.price), s: z => z.price, num: true },
       { k: 'От цены', v: z => pct(d.price ? z.price / d.price - 1 : null), s: z => d.price ? z.price / d.price - 1 : 0, num: true },
-      { k: 'Сила', v: z => z.strength.toFixed(1), s: z => z.strength, num: true },
+      ...['structure', 'volume', 'orderbook', 'observed_events', 'external_estimates', 'model'].map(layer => ({
+        k: LAYER_NAMES[layer], v: z => Number(z.layer_scores?.[layer] || 0).toFixed(1),
+        s: z => z.layer_scores?.[layer] || 0, num: true })),
       { k: 'Источники', v: z => esc(z.label), wrap: true },
       { k: 'Тип', v: z => z.kinds.map(k => `<span style="color:${kindColor(k)}">${esc(kindName(k))}</span>`).join(', '), wrap: true },
     ], (d.zones || []).slice().sort((a, b) => b.price - a.price), { empty: 'Карта ещё не построена (нужна история свечей).' }) +

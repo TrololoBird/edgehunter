@@ -15,7 +15,6 @@ import sqlite3
 import statistics
 import time
 
-import pumps
 import webbrowser
 from typing import Dict, List, Optional
 
@@ -25,12 +24,7 @@ from aiohttp import WSMsgType, web
 
 from config import CONFIG
 from journal import HORIZONS
-from scorer import LONG_PHASES, PHASE_MAX, SHORT_PHASES
 from strategies import SETUPS, confirm
-
-# The old A--F phase names were an unsupported mixture of different methods.
-# v2 deliberately has no phase-name mapping until a source contract is added.
-PHASE_NAMES = {}
 
 logger = logging.getLogger(__name__)
 
@@ -149,8 +143,8 @@ SIG_FIELDS = ('rvol_1m', 'rvol_15m', 'price_change_5m', 'oi_change_5m', 'oi_chan
               'top_gross_venue', 'top_gross_venue_share', 'gross_flow_5m', 'net_flow_5m', 'venues_flow_active',
               'net_venues_active', 'net_top_venue_share', 'flow_aggregate_quality_ok',
               'spot_cvd_source', 'spot_delta_candle_5m',
-              'spot_cvd_event_5m', 'ml_score', 'long_score',
-              'short_score', 'p_edge', 'spot_delta_1h', 'perp_delta_1h', 'depth_imb', 'top_ratio', 'regime',
+              'spot_cvd_event_5m', 'long_score',
+              'short_score', 'spot_delta_1h', 'perp_delta_1h', 'depth_imb', 'top_ratio', 'regime',
               'ls_global', 'ls_top', 'ls_bybit', 'ls_okx', 'hl_long_usd', 'hl_short_usd', 'hl_net_usd', 'cb_premium')
 
 
@@ -221,7 +215,7 @@ def fib_view(plan: Dict, levels: Optional[Dict], direction: int) -> Optional[Dic
     c = (levels or {}).get('extreme')
     if c is not None:
         out['c'] = float(c)
-        # audit C14: the plan's own extensions (strategies.leg: A + k x (B - A), fixed by the impulse) - C + k x leg
+        # audit C14: the plan's own extensions (fixed by the impulse leg, A + k x (B - A)) - C + k x leg
         # drew other lines than the card's targets
         out['ext'] = [[k, a + k * leg] for k in CONFIG.levels.continuation_targets]
     return out
@@ -231,8 +225,8 @@ def _trail_exit(daily, days, direction):
     """The level the lifecycle exits a Turtle trade on (signal_book: the N-day low / high of closed days)."""
     if not daily or not days:
         return None
-    from strategies.turtle import trail_level
-    return trail_level(list(daily), days, direction)
+    from core.position_rules import turtle_trail_level
+    return turtle_trail_level(list(daily), days, direction)
 
 
 def card_view(s, now: float, daily=None) -> Dict:
@@ -277,12 +271,6 @@ def card_view(s, now: float, daily=None) -> Dict:
     }
 
 
-def _anomaly_effect(label: str):
-    from journal import ANOMALY_EFFECT
-    e = ANOMALY_EFFECT.get(label)
-    return {'x': round(e[0], 2), 'n': e[1]} if e else None
-
-
 _DEMO_CACHE: Dict = {'t': 0.0, 'by_card': {}}
 
 
@@ -324,21 +312,14 @@ def build_state(scanner) -> Dict:
     forming = []
     for sym, sig in book.watchlist:
         bull = sig.get('alert_type') == 'LONG'
-        phases = []
-        if CONFIG.scoring.phase_scoring_enabled:
-            phases = [{'phase': p, 'name': PHASE_NAMES.get(p, 'unverified'),
-                       'score': sig.get(f'phase_{p.lower()}_score', 0),
-                       'max': PHASE_MAX[p]} for p in (LONG_PHASES if bull else SHORT_PHASES)
-                       if sig.get(f'phase_{p.lower()}_score', 0) and p in PHASE_NAMES]
-        forming.append({'symbol': sym, 'name': _name(sym), 'direction': 1 if bull else -1, 'phases': phases,
+        forming.append({'symbol': sym, 'name': _name(sym), 'direction': 1 if bull else -1, 'phases': [],
                         'why': context_parts(sig), 'sig': _sig_view(sig)})
     vetoed = [{'symbol': sym, 'name': _name(sym), 'setup': gk, 'reason': reason, 'sig': _sig_view(sig)}
               for sym, gk, reason, sig in book.vetoed]
     anomalies = [{'symbol': a.symbol, 'name': _name(a.symbol), 'label': a.group_key, 'first_seen': a.first_seen,
                   'last_seen': a.last_seen, 'hits': a.hits, 'sig': _sig_view(a.sig), 'why': context_parts(a.sig),
                   'peak': {k: _num(v) for k, v in a.peak.items()},
-                  'rules': [k[3:] for k, v in a.sig.items() if k.startswith('t0_') and v],
-                  'effect': _anomaly_effect(a.group_key)}
+                  'rules': [k[3:] for k, v in a.sig.items() if k.startswith('t0_') and v]}
                  for a in book.anomalies_view()]
     venues = {}
     for venue, st in scanner.fetcher.venue_status().items():
@@ -349,7 +330,7 @@ def build_state(scanner) -> Dict:
         'ts': now,
         'status': scanner._warmup_status(),
         'market': scanner._market_context(),
-        'ml': scanner._ml_status(),
+        'regime': scanner.regime,
         'venues': venues,
         'data_quality': {
             'open_interest': scanner.fetcher.oi_diagnostics(),
@@ -361,13 +342,8 @@ def build_state(scanner) -> Dict:
         'timing': {'scan': scanner.last_scan_sec, 'heavy': scanner.last_heavy_sec, 'tier0': scanner.last_tier0_sec},
         'symbols': len(scanner.market_data), 'hot': len(scanner._hot),
         'cards': cards, 'forming': forming, 'vetoed': vetoed, 'anomalies': anomalies,
-        'pools': scanner.pools.view(),
         'archive_negative': list(CONFIG.strategies.archive_negative),
         'registry': _registry(),
-        'pumps': [dict(r, name=_name(r['symbol'])) for r in pumps.monitor(scanner.market_data, now * 1000,
-                                                                          scanner._pump_cache)]
-                 + [dict(r, name=_name(r['symbol']) + ' ·вне') for r in pumps.monitor_wide(scanner.wide_h1,
-                                                                                         scanner._pump_cache)],
         'session': {'results': dict(results), 'r': [_num(r) for r in r_list]},
         'logic_version': CONFIG.journal.logic_version,
         'news': scanner.event_risk.view() if getattr(scanner, 'event_risk', None) else [],
@@ -407,7 +383,7 @@ class JournalReader:
                                  'rvol_1m', 'price_change_5m', 'oi_change_5m', 'whale_net_5m', 'mfe_4h', 'mae_4h')}
         for k in ('entry', 'sl', 'tp1', 'tp2', 'tp3', 'outcome', 'r_tp1', 'r_tp2', 'rr_tp1', 'reason', 'tp1_src',
                   'tp2_src', 'tp3_src', 'sl_src', 'zone_src', 'setup_ts_ms', 'of_confirm', 'confirms', 'liq_long_5m',
-                  'liq_short_5m', 'top_venue', 'ml_score', 'regime', 'p_edge', 'entry_fill', 'filled', 'logic_version'):
+                  'liq_short_5m', 'top_venue', 'regime', 'entry_fill', 'filled', 'logic_version'):
             out[k] = r[k] if k in keys else None
         out['name'] = _name(r['symbol'])
         out['confirms'] = orjson.loads(out['confirms']) if out.get('confirms') else None

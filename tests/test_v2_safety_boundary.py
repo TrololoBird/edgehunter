@@ -2,6 +2,7 @@ import math
 import sqlite3
 import subprocess
 import asyncio
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
@@ -16,22 +17,14 @@ from macro import Macro
 from strategies import STRATEGIES, SETUPS
 from fetcher import DataFetcher, VenueDeriv
 from journal import SignalJournal
-from scanner import Scanner
 
 
 def test_deploy_precheck_accepts_empty_v2_registry_and_version():
     root = Path(__file__).resolve().parents[1]
+    env = dict(__import__('os').environ, EDGEHUNTER_PYTHON=sys.executable)
     result = subprocess.run([str(root / 'deploy' / 'precheck.sh')], cwd=root, text=True,
-                            capture_output=True, timeout=30)
+                            capture_output=True, timeout=30, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_ml_status_reports_removed_runtime_without_fake_model_fields():
-    scanner = Scanner.__new__(Scanner)
-    scanner.regime = None
-    status = scanner._ml_status()
-    assert status == {'ml_runtime': 'removed', 'regime': None}
-    assert 'anomaly_ready' not in status and 'pretrained_rows' not in status
 
 
 def test_disabled_notifier_does_not_retry_queued_messages():

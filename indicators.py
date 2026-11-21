@@ -124,7 +124,7 @@ def compute_indicators_batch(frames: Dict[str, pl.DataFrame], funding: Dict[str,
     minus_dm = pl.when((down_move > up_move) & (down_move > 0)).then(down_move).otherwise(0.0)
     tr = pl.max_horizontal(high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs())
     # Wilder's smoothing seeded with the mean of its first 14 inputs (as Wilder / TA-Lib): an EMA seeded with the
-    # first value had not converged on the live 99-candle frame (ADX up to 7% off, research/talib_check.md)
+    # Seed from the initial Wilder window so short live histories do not start from an arbitrary first value.
     row = _over(pl.int_range(pl.len()))
 
     def wilder(e: pl.Expr, start: int, seed_n: int) -> pl.Expr:
@@ -133,14 +133,14 @@ def compute_indicators_batch(frames: Dict[str, pl.DataFrame], funding: Dict[str,
                   .when(row == start + seed_n - 1).then(_over(e.rolling_sum(window_size=seed_n)) / 14)
                   .otherwise(e))
         return _over(seeded.ewm_mean(alpha=1 / 14, adjust=False, ignore_nulls=True))
-    # TA-Lib's ADX: the DM / TR sums start from 13 values (period - 1), the ADX from the mean of the first 14 DX
+    # The DM / TR sums start from 13 values (period - 1), the ADX from the mean of the first 14 DX values.
     plus_di = _safe_div(100 * wilder(plus_dm, 1, 13), wilder(tr, 1, 13))
     minus_di = _safe_div(100 * wilder(minus_dm, 1, 13), wilder(tr, 1, 13))
     dx = _safe_div(100 * (plus_di - minus_di).abs(), plus_di + minus_di)
     df = df.with_columns(wilder(dx, 14, 14).alias('adx'),
                          # Wilder's ATR14 (owner 2026-10-18: one ATR everywhere; was a 14-candle simple mean)
                          wilder(tr, 1, 14).alias('atr'))
-    # the previous candle's ADX: Raschke's Holy Grail needs ADX > 30 AND rising
+    # Keep the previous candle's ADX separately for descriptive context.
     df = df.with_columns(_over(pl.col('adx').shift(1)).alias('adx_prev'))
     # Squeeze: width within a small tolerance of its lookback minimum (exact float equality with a rolling
     # minimum fails on rounding noise even for a perfectly flat range)
@@ -213,8 +213,6 @@ TIER0_COLUMNS = (
     # Explicit freshness/coverage contracts.  Missing is represented as NULL/NaN by callers and never as a positive
     # default; the signal book fails closed before a live entry when the core contract is not fresh.
     'data_quality_ok', 'flow_quality_ok', 'oi_quality_ok',
-    # ml.AnomalyModel: IsolationForest score (lower = more unusual), its flag, and whether it is fitted
-    'ml_score', 'ml_anomaly', 'ml_ready',
 )
 
 QUARTER_SEC = 900

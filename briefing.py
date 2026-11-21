@@ -429,8 +429,8 @@ class Briefing:
         md = self.sc.market_data.get(symbol)
         oi = None
         if md is not None and getattr(md, 'oi_samples', None):
-            from strategies.oi_build import _oi_change
-            oi = _oi_change(list(md.oi_samples), time.time() * 1000, 60)
+            from fetcher import oi_change
+            oi = oi_change(list(md.oi_samples), time.time() * 1000, 60)
         parts = []
         if r:
             parts.append(f"лонгов {r / (1 + r) * 100:.0f}% счетов (Binance)")
@@ -922,7 +922,6 @@ class Briefing:
                 t = None
             if t:
                 parts.append(t)
-        # the archive verdict on these zones (research/sr_zones.md) was void - wrong method, redone before any claim
         parts.append('<i>Зоны — места, где цена разворачивалась (1h/4h/1d). Механические правила, не совет.</i>')
         return '\n\n'.join(p for p in parts if p)
 
@@ -1627,7 +1626,7 @@ class Briefing:
             self._bias[symbol] = b
             if old != 'unset' and b != old and b is not None:
                 self._post(f"🧭 {_short(symbol)}: смещение старшего ТФ {BIAS_RU.get(old, old)} → <b>{BIAS_RU.get(b, b)}</b>"
-                           # audit N23: no BTC veto exists since eng-100 (regime_against_mult = 1): no such claim
+                           # BTC bias is descriptive context; it does not claim a veto or risk multiplier.
                            ,
                            key=f"bias|{symbol}|{b}", every_sec=3600)
 
@@ -1752,13 +1751,6 @@ class Briefing:
         failed = errors.alert_text()      # its own accumulator: the Health line drains health_text() every minute
         if failed:
             self._post(f"🛠 Бот: ошибки компонентов за 15 мин — {failed}", key='health|errors', every_sec=3600, topic='service')
-        # eng-175: after a restart the daily / 1h histories load in ~7-10 min and blind_text keeps a 15 min window:
-        # every restart posted this as a fault (live 28.10: 18:57 and 20:39 UTC, clear by +20 min). Only a gate
-        # still stopping strategies after 30 min of uptime is reported
-        blind = self.sc.blind_text() if time.time() - getattr(self.sc, '_started_at', 0) >= 1800 else ''
-        if blind:
-            self._post(f"🛠 Бот: проверки сетапов ограничены глубиной истории (включая историю до паттерна) — {blind}",
-                       key='health|blind', every_sec=3600, topic='service')
         rss = (getattr(self.sc, 'health', None) or {}).get('rss_mb')
         memory = memory_snapshot()
         try:

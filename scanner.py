@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from collections import deque
 from typing import Dict, List, Optional, Set, Tuple
 
-import numpy as np
 import polars as pl
 
 from config import CONFIG
@@ -23,8 +22,6 @@ from levels import RESAMPLE_QUALITY, atr_of, resample
 from positioning import Positioning
 import scenarios
 from macro import Macro
-from pools import Pools
-import sectors
 from storage import atomic_write
 from watchdog import LoopWatchdog
 from zones import RawLevel, build_raw, merge
@@ -33,10 +30,8 @@ from flow import FUTURES_VENUES
 from indicators import (TIER0_COLUMNS, calculate_tier0_metrics, compute_indicators_batch, merge_live_candle, minute_delta,
                         seasonal_scale)
 from notifier import Notifier
-from scorer import PhaseScorer, score_closed, signals_from_rows
-from strategies import STRATEGIES
-from strategies import confirm
-from strategies.detect import LiveDetector
+from scorer import MarketEventScorer, score_closed, signals_from_rows
+from strategies import STRATEGIES, confirm
 from strategies.structure import PART_COLUMNS, build_maps, part_candles, trend_w_of
 from netstate import NETWORK
 from extdata import us_session
@@ -132,10 +127,6 @@ def _rr_text(lv: Dict) -> str:
     return f"{lv['rr_tp1']:.1f}" + (f" (blended {blend:.1f})" if blend is not None else '')
 
 
-def _row8(c) -> List[float]:
-    """A candle as exactly 8 floats [t, o, h, l, c, quote, taker buy quote, base], None / missing fields NaN."""
-    row = [float('nan') if v is None else float(v) for v in list(c)[:8]]
-    return row + [float('nan')] * (8 - len(row))
 
 
 class Scanner:
@@ -152,7 +143,7 @@ class Scanner:
     def __init__(self, journal=None):
         self.fetcher = DataFetcher()
         self.health: Dict = {}                   # the last Health reading (/api/health)
-        self.scorer = PhaseScorer()
+        self.scorer = MarketEventScorer()
         self.web = None   # webui.WebUI, attached by main.py
         self.journal = journal
         self.notifier = Notifier()
@@ -167,10 +158,6 @@ class Scanner:
         from extdata import ExternalData
         self.ext = ExternalData(self.fetcher)
         self.book = SignalBook()
-        from smallcap import SmallCapWatch
-        # Small-cap pump/dump detection is legacy strategy logic.  It is not
-        # constructed while the source-gated v2 registry is empty.
-        self.smallcap = SmallCapWatch(self.fetcher) if CONFIG.strategies.smallcap_watch and STRATEGIES else None
         self.market_data: Dict[str, MarketData] = {}
         self._running = False
         self._tasks: List[asyncio.Task] = []
@@ -179,11 +166,9 @@ class Scanner:
         self._previous_keys: Set[Tuple[str, str]] = set()
         # Heavy-pass cache: closed-candle rows per symbol, the closed futures indicator frame, its signature
         self._rows: Dict[str, Dict] = {}
-        self._recent_setup: Dict[str, int] = {}     # symbol -> ms of its last detected setup (hot-set filler)
         self._cb_median: Optional[float] = None        # the universe's median Coinbase premium (the USDT basis)
         self._futures_closed = pl.DataFrame()
         self._frame_parts: Dict[str, pl.DataFrame] = {}
-        self._m15_cache: Dict[str, tuple] = {}     # symbol -> (frame object, its candles): see _loopside_m15
         self._heavy_signature = None
         self.last_heavy_sec = 0.0
         self.last_scan_sec = 0.0
@@ -199,12 +184,7 @@ class Scanner:
         self.watchdog = LoopWatchdog()
         self.positioning = Positioning(self.fetcher)
         self.macro = Macro()
-        self._pump_cache: Dict = {}
         # wide watch (eng-57): 1h candles of every Binance perpetual OUTSIDE the universe -> pump / dump monitor + journal
-        self.wide_h1: Dict[str, list] = {}
-        self._wide_fired: set = set()
-        self.pools = Pools()      # pumps.monitor: symbol -> (last 1h candle ts, scan result)
-        self.pools.small_of = lambda: self.fetcher.small_caps    # eng-99: the small-cap tier trades its own strategies
         self._level_raw: Dict[str, List[RawLevel]] = {}
         self._level_sig: Dict[str, tuple] = {}
         self.book.levels_of = self._levels_of
@@ -213,7 +193,7 @@ class Scanner:
         self.book.tf_atr_of = self._tf_atrs
         self.book.h4_of = lambda symbol: (lambda md: md.h4 if md else None)(self.market_data.get(symbol))
         self.book.htf_of = lambda symbol: (lambda md: (md.h1 or md.htf_klines) if md else None)(self.market_data.get(symbol))
-        self.book.context_of = lambda symbol: self.detector.context.get(symbol)
+        self.book.context_of = lambda symbol: self._contexts.get(symbol)
         self.book.band_of = self._opposite_band
         # eng-137 (audit A02): the entry minute judged on the trades after the entry
         self.book.track_from = self.fetcher.track_from
@@ -225,17 +205,13 @@ class Scanner:
         self.book.market_state_of = lambda: self.market_state
         self._micro: Dict[str, tuple] = {}
         self.fetcher.log_liquidations = self.journal is not None
-        # Setup detectors (sweeps, liquidation exhaustion, absorption, whale accumulation) and the quick level map of
-        # every coin they use (rebuilt from the closed 15m candles after each close; card coins get the full map)
-        self.detector = LiveDetector()
-        # Market state for every setup's context: universe median and BTC moves (see _update_market_state)
+        # Generic market context derived from closed-candle maps for telemetry and position management.
+        self._contexts: Dict[str, object] = {}
         self.market_state: Dict[str, float] = {}
         self._quick_raw: Dict[str, List[RawLevel]] = {}
         self._context_poll = 0.0
         self._context_sig: Dict[str, tuple] = {}
         # crypto_maniac's OI robot: the last final minute checked and the last signal per coin (his 3h cooldown)
-        self._oi_checked: Dict[str, int] = {}
-        self._oi_fired: Dict[str, int] = {}
         self._context_task: Optional[asyncio.Task] = None
         self._maps_pool = None          # ProcessPoolExecutor (one worker) for level maps: see _maps_executor
         self._recorder_pool = None      # isolated from maps: recording must survive a map-worker crash
@@ -244,35 +220,7 @@ class Scanner:
             'maps_wall_ms': 0.0, 'maps_max_payload_bytes': 0,
             'maps_max_wall_ms': 0.0, 'maps_broken': 0,
         }
-        self._blind_at: Dict[Tuple[str, str], float] = {}   # (symbol, strategy) -> when a history gate last stopped it
-        from strategies.loopside import LoopDetectors
-        # eng-59: the loop-side detectors live in strategies/loopside.py (the archive replay runs the same code)
-        self.loopside = LoopDetectors(self._minute_candles, self._loopside_m15)
-        self.loopside.volume_rank = self._volume_rank
         self._rank_cache: tuple = (0.0, {})
-
-    def _loopside_m15(self, symbol: str) -> List[List[float]]:
-        """The closed 15m candles of a symbol for the loop-side detectors (read-only for them). Every detector of every
-        coin asked part_candles() to rebuild the whole list from the Polars frame (watchdog: 1-2 s loop stalls in
-        part_candles): kept per frame object, a 15m close replaces the frame and with it the entry."""
-        part = self._frame_parts.get(symbol)
-        hit = self._m15_cache.get(symbol)
-        if hit is not None and hit[0] is part:
-            return hit[1]
-        candles = part_candles(part)[0]
-        self._m15_cache[symbol] = (part, candles)
-        return candles
-
-    def _volume_rank(self, symbol: str) -> Optional[int]:
-        """The coin's rank by 24h quote volume among the scanned markets (1 = largest), refreshed once a minute."""
-        at, ranks = self._rank_cache
-        if time.time() - at > 60:
-            ordered = sorted(self.market_data.items(), key=lambda kv: -(kv[1].quote_volume_24h or 0.0))
-            ranks = {s: i + 1 for i, (s, _) in enumerate(ordered)}
-            self._rank_cache = (time.time(), ranks)
-        return ranks.get(symbol)
-
-    # ------------------------------------------------------------------ lifecycle
 
     async def initialize(self):
         logger.info("Initializing scanner...")
@@ -308,8 +256,7 @@ class Scanner:
     def start(self):
         self._running = True
         loops = [self.tier0_loop(), self.scan_loop(), self.universe_loop(), self.positioning_loop(), self.state_loop(),
-                 self.levels_loop(), self.macro_loop(), self.pools_loop(), self.event_risk_loop(),
-                 self.wide_watch_loop()]
+                 self.levels_loop(), self.macro_loop(), self.event_risk_loop()]
         if CONFIG.briefing.enabled:
             from briefing import Briefing
             self.briefing = Briefing(self)
@@ -328,14 +275,7 @@ class Scanner:
                                               lambda: self._running))
         if self.journal:
             loops.append(self.journal.evaluate_loop(self.fetcher))
-            # P(edge) model state = the journal itself: replay the labelled rows, then the regime Edge table
-            self._background_thread(self.journal.refresh_confirm_stats)
-            self._background_thread(self.journal.refresh_hit_rates)
-            self._background_thread(self.journal.refresh_anomaly_effects)
         self._tasks = [asyncio.create_task(c, name=f'scanner-loop-{i}') for i, c in enumerate(loops)]
-        if self.smallcap is not None:
-            # eng-161: the small caps on their 1m stream from the start (the wide watch refreshes the list hourly)
-            self._tasks.append(asyncio.create_task(self.smallcap.restore(set(self.market_data))))
         self.notifier.resume()                  # audit B05: trading messages a previous run left undelivered
 
     async def _seed_okx_later(self):
@@ -441,8 +381,6 @@ class Scanner:
         await self.demo.close()
         await self.ext.close()
         await self.positioning.close()
-        if self.smallcap is not None:
-            await self.smallcap.close()
         await self.fetcher.stop()
         logger.info("Scanner stopped gracefully")
 
@@ -506,10 +444,10 @@ class Scanner:
             m['spot_cvd_source'] = 'flow_snapshot_plus_1m_ohlcv' if spot_flow is not None else '1m_ohlcv_taker_aggregate'
             m['agg_oi_change_5m'] = self.fetcher.deriv_snapshot(symbol, now_ms)['agg_oi_change_5m']
             # eng-88: OI over 15 / 60 minutes beside the 5m one (an OI build is a fast 5m step or a running hour)
-            from strategies.oi_build import _oi_change
+            from fetcher import oi_change
             samples = list(md.oi_samples)
             for label, minutes in (('oi_chg_15m', 15), ('oi_chg_60m', 60)):
-                v = _oi_change(samples, now_ms, minutes)
+                v = oi_change(samples, now_ms, minutes)
                 m[label] = v
             # eng-89: rush orders of the last 10 / 30 s; the 5m futures flow against the visible book within 1% on its
             # side (Cont-Kukanov-Stoikov: short-horizon impact scales with the order-flow imbalance over the depth)
@@ -603,10 +541,6 @@ class Scanner:
             md.tier0 = m
             md.is_tier_0_anomaly = held
 
-    async def _score_anomalies(self, symbols: List[str], metrics: Dict[str, Dict[str, float]], now: float):
-        """Compatibility hook: ML inference was removed from the live loop."""
-        return None
-
     async def _update_hot(self):
         """
         Hot symbols (order books, Hyperliquid trades): cards in a trade > in the zone > watching > anomalies /
@@ -632,11 +566,7 @@ class Scanner:
         # free slots: coins with a setup in the last 3 hours (most recent first), then the pinned coins - the systems
         # entering at their signal's close (ORB, VA80, Bollinger, pump) never had a waiting card, so their coin had no
         # synced book at the entry (2026-10-05: 13 of 25 slots used, `_book` missing on nearly every entry)
-        now_ms = int(now * 1000)
-        fillers = [s for s, t in sorted(self._recent_setup.items(), key=lambda kv: -kv[1])
-                   if now_ms - t <= 3 * 3_600_000 and s in self.market_data]
-        pinned = set(CONFIG.exchange.pinned_bases)
-        fillers += [s for s in self.market_data if s.split('/')[0] in pinned]
+        fillers = [s for s in self.market_data if s.split('/')[0] in set(CONFIG.exchange.pinned_bases)]
         for s in fillers:
             if len(wanted) >= slots:
                 break
@@ -831,28 +761,6 @@ class Scanner:
                 if not signal['is_structured'] or symbol in futures_frames]
 
     @staticmethod
-    def _closed_range_breakout(frame, now_ms):
-        step = 900_000
-        if frame.height < 21:
-            return None
-        rows = frame.tail(21).select('timestamp', 'high', 'low', 'close').rows()
-        ts, _, _, close = rows[-1]
-        if not ts + step <= now_ms < ts + 2 * step:
-            return None
-        if any(row[0] != ts - (20 - i) * step for i, row in enumerate(rows)):
-            return None
-        if any(not all(v is not None and math.isfinite(v) and v > 0 for v in row[1:])
-               or not row[2] <= row[3] <= row[1] for row in rows):
-            return None
-        high = max(row[1] for row in rows[:-1])
-        low = min(row[2] for row in rows[:-1])
-        if low <= close <= high:
-            return None
-        up = close > high
-        return {'range_breakout': 'RANGE BREAK UP' if up else 'RANGE BREAK DOWN',
-                'setup_ts_ms': ts, 'reference_price': close, 'range_boundary': high if up else low,
-                'contract_id': 'closed_15m_range_20_v1'}
-
     async def _perform_scan(self):
         spot_frames, futures_frames, funding, closed_until, signature = await self._merge_rows()
         self._accumulate_agg()
@@ -868,10 +776,8 @@ class Scanner:
                                                         tier0, closed_until, self._agg_extras())
             self._futures_closed, self._rows, self._heavy_signature = futures_all, rows, signature
             parts = await asyncio.to_thread(self._split_frame, futures_all)
-            # the loop-side detectors' candle lists are built here, off the loop (the first detector to ask after a 15m
-            # close rebuilt them on the loop: a 2.2 s stall at 14:30 on 2026-10-27), and swapped in together with the frames
-            cache = await asyncio.to_thread(lambda: {sym: (part, part_candles(part)[0]) for sym, part in parts.items()})
-            self._frame_parts, self._m15_cache = parts, cache
+            # Swap closed-candle frames as one snapshot after the heavy pass completes.
+            self._frame_parts = parts
             self.last_heavy_sec = time.time() - started
             await self._schedule_context_refresh()
             self._update_volatility(futures_all)
@@ -906,35 +812,8 @@ class Scanner:
             md.current_long_score, md.current_short_score = sig['long_score'], sig['short_score']
             self._enrich(symbol, md, sig)
 
-        # Before the Tier-0 warm-up ends the 5m metrics span less than 5 minutes: no new signals or journal rows yet.
-        # Raw anomalies must be present on two consecutive scans (structured ones come from closed candles already,
-        # detected setups fire once per event).
+        # Before the Tier-0 warm-up ends, the metric window is incomplete; hold all cards and journal writes.
         warmed_up = time.time() - self._started_at >= CONFIG.tier0.warmup_sec
-        if warmed_up:
-            signals += self._detect_setups()
-            # Do not open latency-sensitive setups from stale cross-venue data;
-            # exits and position management continue below unchanged.
-            quality_state = getattr(self.fetcher, 'quality_state', {})
-            if quality_state:
-                filtered = []
-                for symbol, sig in signals:
-                    if sig.get('setup') in ('PUMP START', 'DUMP START', 'BREAKOUT'):
-                        states = [q for (kind, key), q in quality_state.items() if key == symbol and kind in ('oi', 'book')]
-                        if states and not all(q.usable_for_entry for q in states):
-                            sig = dict(sig, skip='DATA_QUALITY_VETO')
-                            logger.info('Data quality veto: %s %s', symbol, sig.get('setup'))
-                            continue
-                    filtered.append((symbol, sig))
-                signals = filtered
-            if self.smallcap is not None:
-                for symbol, sig in self.smallcap.drain():
-                    if symbol in self.market_data:
-                        continue                 # joined the universe meanwhile: its own detector decides
-                    logger.info(f"Setup detected: {symbol} {sig['setup']} - {sig['setup_note']} (small cap, live 1m)")
-                    signals.append((symbol, sig))
-            for symbol, sig in signals:
-                if sig.get('setup') in ('PUMP START', 'DUMP START'):
-                    await self._pd_enrich(symbol, sig)
         current_keys = {(symbol, sig['alert_type']) for symbol, sig in signals if not sig.get('is_setup')}
         signals = self._filter_candle_signals(self._signal_batcher.add(signals), futures_frames)
         persistent = [(symbol, sig) for symbol, sig in signals
@@ -950,19 +829,8 @@ class Scanner:
         if self.journal:
             if warmed_up:
                 written = await self.journal.arecord(persistent, {symbol: self._price_of(symbol) for symbol, _ in persistent})
-                if CONFIG.timeframe.rest_timeframe == '15m':
-                    breakout_signals = [(symbol, signal) for symbol, frame in futures_frames.items()
-                                        if (signal := self._closed_range_breakout(frame, int(now * 1000))) is not None]
-                    if breakout_signals:
-                        written += await self.journal.arecord(
-                            breakout_signals, {symbol: sig['reference_price'] for symbol, sig in breakout_signals})
                 for tracked in entries:
                     await self.journal.arecord_entry(tracked)
-                # eng-150: the shadow ORB from a fixed 13:30 UTC open - a journal row only, never a card
-                shadow, self.loopside.orb_shadow = self.loopside.orb_shadow, []
-                if STRATEGIES:
-                    for found in shadow:
-                        await self.journal.arecord_entry(_orb_shadow_row(found))
             for tracked in self.book.finished_now:
                 logger.info(f"Card {tracked.symbol} {tracked.group_key}: {tracked.status} - {tracked.finish_reason}")
                 await self.journal.arecord_card(tracked)
@@ -1002,9 +870,7 @@ class Scanner:
                 self._background_task(self.demo.sync_targets(
                     [s for s in self.book.signals.values() if s.entered_at and not s.finished and s.best_target]))
             for tracked, event in self.book.events:
-                if event == 'ADD':
-                    self._background_task(self.demo.on_add(tracked))
-                elif event == 'RESTOP':
+                if event == 'RESTOP':
                     self._background_task(self.demo.on_restop(tracked))
                 elif event == 'PARTIAL':
                     self._background_task(self.demo.on_partial(tracked))
@@ -1012,72 +878,6 @@ class Scanner:
                     self._background_task(self.demo.on_target(tracked, int(event[2])))
             for tracked in self.book.finished_now:
                 self._background_task(self.demo.on_finish(tracked))
-
-    def _drain_history_skips(self) -> None:
-        """eng-132: the strategies a history gate stopped (loop side and the maps worker's contexts) to the journal."""
-        rows = self.detector.skip_log + self.loopside.skip_log
-        if not rows:
-            return
-        self.detector.skip_log, self.loopside.skip_log = [], []
-        self.loopside._skip_seen.clear()
-        now = time.time()
-        for symbol, strategy, *_ in rows:
-            self._blind_at[(symbol, strategy)] = now
-        if self.journal:
-            self._background_thread(self.journal.record_history_skips, rows)   # the journal's lock: off the loop
-
-    def blind_text(self, window_sec: float = 900.0, min_coins: int = 20) -> str:
-        """'pump 284 coins, ...': the strategies a history gate stopped on at least `min_coins` coins within the window
-        (after a restart the 1h / 1d histories load for about an hour: those strategies see nothing until then)."""
-        cutoff = time.time() - window_sec
-        for key in [k for k, t in self._blind_at.items() if t < cutoff]:
-            del self._blind_at[key]
-        per: Dict[str, int] = {}
-        for _, strategy in self._blind_at:
-            per[strategy] = per.get(strategy, 0) + 1
-        return ', '.join(f"{s} {n} coins" for s, n in sorted(per.items(), key=lambda x: -x[1]) if n >= min_coins)
-
-    def _detect_setups(self) -> List[Tuple[str, Dict]]:
-        """Return only source-verified setups.
-
-        The legacy detector modules are still present for forensic analysis, but
-        an empty v2 registry is an intentional hard stop.  This prevents an old
-        detector from creating a setup row merely because a class or name still
-        exists in the checkout.
-        """
-        if not STRATEGIES:
-            self._drain_history_skips()
-            return []
-        out: List[Tuple[str, Dict]] = []
-        now_ms = int(time.time() * 1000)
-        for symbol, md in self.market_data.items():
-            if not self.detector.wants(symbol, md.minute_closed_until, md.tier0):
-                continue
-            bands = self.fetcher.depth.liquidity_bands(symbol)
-            setups = self.detector.scan(symbol, self._minute_candles(symbol), md.tier0, now_ms, bands)
-            setups.extend(self.loopside.scan(symbol, md, now_ms))
-            if setups:
-                self._recent_setup[symbol] = now_ms
-            for setup in setups:
-                sig = dict(md.tier0)
-                sig.update(is_setup=True, is_structured=False, is_tier_0_anomaly=False, active_phases=[],
-                           long_score=0, short_score=0, alert_type='LONG' if setup['direction'] > 0 else 'SHORT')
-                sig.update(setup)
-                row = self._rows.get(symbol) or {}
-                # the closed candle's 1h spot-vs-perp reading (a breakout is vetoed perp-led like D / F)
-                sig['perp_led_long'] = bool(row.get('perp_led_long'))
-                sig['perp_led_short'] = bool(row.get('perp_led_short'))
-                # the closed candle's 1h spot / perp flows (journal features, like the phase setups carry)
-                for key in ('spot_delta_1h', 'perp_delta_1h', 'adx', 'adx_prev'):
-                    if row.get(key) is not None:
-                        sig[key] = row[key]
-                if setup['setup'].startswith('SWEEP'):
-                    self._sweep_wick(symbol, md, setup, sig)
-                self._enrich(symbol, md, sig)
-                logger.info(f"Setup detected: {symbol} {setup['setup']} - {setup['setup_note']}")
-                out.append((symbol, sig))
-        self._drain_history_skips()                  # once a scan (was once per coin)
-        return out
 
     def _opposite_band(self, symbol: str, direction: int, asof_ms: Optional[int] = None) -> Optional[float]:
         """BB(20, 2) of the closed 4h candles (eng-84: the W / M is read on 4h; was 15m): the upper band for a long,
@@ -1093,92 +893,6 @@ class Scanner:
         mean = sum(closes) / 20
         sd = (sum((x - mean) ** 2 for x in closes) / 20) ** 0.5       # population sigma (Bollinger)
         return mean + direction * 2 * sd
-
-    async def wide_watch_loop(self):
-        """
-        eng-57: the universe holds 70 coins with complete data (a spot pair, >= 2 other venues, >= $10M): the biggest
-        small-cap pumps / dumps (no spot pair, a fresh listing) were never seen. Once an hour (a few minutes after the
-        close) the 1h candles of every other USDT perpetual >= wide_min_volume run the pump / dump monitor (dashboard)
-        and the dump-bounce rule; its events are JOURNALED (vetoed 'outside_universe': no streams there, so no card /
-        demo trade) - the forward test of the research rule on the whole market it was measured on.
-        """
-        if not STRATEGIES:
-            # The old pump/dump monitor is not a source-verified strategy and
-            # must not emit journal rows or feed the card lifecycle in v2.
-            while self._running:
-                await asyncio.sleep(3600)
-            return
-        from strategies.pump import MAJORS, dump_bounce
-        cfg = CONFIG.strategies
-        await asyncio.sleep(600)
-        while self._running:
-            started = time.time()
-            try:
-                rows = await self.fetcher._rest_call(self.fetcher.futures_exchange, 'fapiPublicGetTicker24hr',
-                                                     priority=2, weight=40)
-                by_id = getattr(self.fetcher.futures_exchange, 'markets_by_id', {}) or {}
-                wanted = []
-                qv: Dict[str, float] = {}
-                for t in rows or []:
-                    m = by_id.get(t.get('symbol'))
-                    m = m[0] if isinstance(m, list) else m
-                    if not m or not m.get('swap') or m.get('quote') != 'USDT' or m['symbol'] in self.market_data:
-                        continue
-                    if (m.get('info', {}).get('underlyingType') in CONFIG.exchange.excluded_underlying_types or
-                            m.get('base') in CONFIG.exchange.excluded_bases or m.get('base') in MAJORS):
-                        continue
-                    if float(t.get('quoteVolume') or 0) >= cfg.wide_min_volume:
-                        wanted.append((m['symbol'], t['symbol'], float(t.get('lastPrice') or 0)))
-                        qv[m['symbol']] = float(t.get('quoteVolume') or 0)
-                sem = asyncio.Semaphore(4)
-
-                async def one(sym, bid, last):
-                    async with sem:
-                        try:
-                            k = await self.fetcher._fetch_klines('futures', sym, '1h', 200, priority=2)
-                        except Exception as e:
-                            logger.debug(f"wide watch: 1h candles failed for {sym}: {e}")
-                            return
-                    now_ms = time.time() * 1000
-                    h1 = [[int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[7]), float(x[10])]
-                          for x in k or [] if int(x[6]) < now_ms]
-                    self.wide_h1[sym] = h1
-                    found = dump_bounce(h1, int(now_ms)) if len(h1) >= 190 else None
-                    if found and (sym, found['anchor_ts']) not in self._wide_fired:
-                        self._wide_fired.add((sym, found['anchor_ts']))
-                        sig = dict(found, is_setup=True, is_structured=False, is_tier_0_anomaly=False,
-                                   active_phases=[], long_score=0, short_score=0, alert_type='SHORT',
-                                   card_veto='outside_universe')
-                        logger.info(f"Wide watch: {sym} {found['setup']} - {found['setup_note']} (journal only)")
-                        await self.journal.arecord([(sym, sig)], {sym: last or h1[-1][4]})
-
-                await asyncio.gather(*(one(*w) for w in wanted))
-                if self.smallcap is not None:
-                    # eng-158: the same coins on the live 1m watch (one dynamic Binance connection)
-                    await self.smallcap.set_coins([(s, b, qv.get(s, 0.0)) for s, b, _ in wanted], self.wide_h1)
-                for sym in [s for s in self.wide_h1 if s in self.market_data or s not in {w[0] for w in wanted}]:
-                    self.wide_h1.pop(sym, None)
-                logger.info(f"Wide watch: {len(wanted)} perpetuals outside the universe scanned in "
-                            f"{time.time() - started:.0f}s")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"Wide watch failed: {e}")
-            now = time.time()
-            await asyncio.sleep(max(600.0, 3600 - now % 3600 + 240))
-
-    def _sweep_wick(self, symbol: str, md: MarketData, setup: Dict, sig: Dict):
-        """
-        What happened on the sweep candle (journal features; stats decide whether they matter): liquidations of the
-        swept side on every venue (the stops that ran are forced exits) and the Binance OI change across the candle.
-        """
-        from flow import LIQ_LONG, LIQ_SHORT
-        start = int(setup['anchor_ts']) // 1000
-        field = LIQ_LONG if setup['direction'] > 0 else LIQ_SHORT          # a sweep of lows took the longs' stops
-        sig['liq_on_wick'] = self.fetcher.flow.symbol_range(symbol, field, start, start + 900)
-        before = [v for t, v in md.oi_samples if t <= start * 1000]
-        after = [v for t, v in md.oi_samples if t <= (start + 900) * 1000]
-        sig['oi_change_sweep'] = after[-1] / before[-1] - 1 if before and after and before[-1] else None
 
     def _recorder_executor(self):
         """Dedicated process: recorder failures must not poison level-map computation."""
@@ -1196,7 +910,7 @@ class Scanner:
 
     def _maps_executor(self):
         """
-        One worker PROCESS for level maps (zones.build_raw + detector contexts, pure Python): in threads they held the
+        One worker PROCESS for level maps (zones.build_raw and generic market contexts, pure Python): in threads they held the
         GIL after every 15m close while ~300 maps were rebuilt, and the loop stalled 1-4s.
         """
         if self._maps_pool is not None and getattr(self._maps_pool, '_broken', False):
@@ -1229,11 +943,6 @@ class Scanner:
         # and no 4-day 5m history for a quick map of a coin whose full map (levels_loop) already has it
         liq = [e for e in md.liq_events if now_ms - e[0] <= 86_400_000]
         candles_4d = list(md.htf_5m) if good('5m') and (not with_context or symbol not in self._level_raw) else []
-        # crypto_maniac's systems read 499 15m / 1h candles: sent as numpy arrays (pickled as one buffer, not ~3500
-        # float objects per coin on the feeder thread)
-        long_15m_ready = (qualities.get('15m') or {}).get('long_history_quality') == 'VALID_COMPLETE'
-        long_15m = np.asarray(md.m15_long, dtype=np.float64) if with_context and long_15m_ready else ()
-        long_1h = np.asarray(md.h1_long, dtype=np.float64) if with_context and good('1h') and len(md.h1_long) else ()
         h1 = list(md.h1) if good('1h') else []
         htf_klines = list(md.htf_klines) if good('1h') else []
         daily = list(md.d1) if good('1d') else []
@@ -1241,7 +950,7 @@ class Scanner:
         weekly = list(md.w1) if good('1w') else []
         day_pocs = list(md.day_pocs) if good('5m') else []
         return (symbol, part.select(PART_COLUMNS), h1, htf_klines, list(md.htf_oi), liq, now_ms,
-                candles_4d, with_context, long_15m, long_1h, daily, h4, weekly, day_pocs)
+                candles_4d, with_context, daily, h4, weekly, day_pocs)
 
     LEVEL_HISTORY_TIMEFRAMES = ('15m', '1h', '4h', '1d', '1w')
 
@@ -1333,29 +1042,9 @@ class Scanner:
             return None
         return result
 
-    def _correlates(self) -> Dict[str, np.ndarray]:
-        """The SMT correlates' 15m histories (BTC for every coin, ETH for BTC): the long REST history + the frame."""
-        out = {}
-        for name in ('BTC', 'ETH', 'SOL'):
-            symbol = f"{name}/USDT:USDT"
-            md = self.market_data.get(symbol)
-            if md is None:
-                continue
-            part = self._frame_parts.get(symbol)
-            if self._frame_quality(symbol, part)['state'] != 'READY':
-                continue
-            candles, _ = part_candles(part)
-            # 8 fields each (the base volume NaN when absent): the long REST rows and the frame's candles differ in
-            # width across versions, and one ragged row failed every quick map ('inhomogeneous shape')
-            merged = {int(c[0]): _row8(c) for c in candles}
-            if merged:
-                out[name] = np.asarray([merged[t] for t in sorted(merged)], dtype=np.float64)
-        return out
-
     async def _build_maps(self, jobs: List[tuple]) -> Dict[str, tuple]:
         if not jobs:
             return {}
-        corr = self._correlates() if any(job[8] for job in jobs) else None
         from concurrent.futures.process import BrokenProcessPool
         out_all: Dict[str, tuple] = {}
         for offset in range(0, len(jobs), 30):
@@ -1365,8 +1054,8 @@ class Scanner:
                 # Keep IPC bounded. A full universe payload reached 38 MB and
                 # held both parent and worker copies during a context refresh.
                 payload_bytes = await asyncio.to_thread(
-                    lambda: len(__import__('pickle').dumps((batch, corr), protocol=5)))
-                out = await asyncio.get_running_loop().run_in_executor(self._maps_executor(), build_maps, batch, corr)
+                    lambda: len(__import__('pickle').dumps(batch, protocol=5)))
+                out = await asyncio.get_running_loop().run_in_executor(self._maps_executor(), build_maps, batch)
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 metrics = self._pool_metrics
                 metrics['maps_passes'] += 1
@@ -1411,9 +1100,9 @@ class Scanner:
                 if not self._level_history_ready(symbol, history):
                     self._quick_raw.pop(symbol, None)
                     self._context_sig.pop(symbol, None)
+                    self._contexts.pop(symbol, None)
                     self._level_raw.pop(symbol, None)
                     self._level_sig.pop(symbol, None)
-                    self.detector.forget(symbol)
                     continue
                 # + the higher-timeframe histories: after a start the first quick map is built before the 1h / 4h /
                 # daily / weekly candles load and held no level of theirs until the next 15m close (eng-69)
@@ -1439,7 +1128,7 @@ class Scanner:
                     continue  # history changed while the process worker was building the map
                 self._context_sig[symbol] = signatures[symbol]
                 self._quick_raw[symbol] = raw
-                self.detector.set_context(symbol, context, int(time.time() * 1000))
+                self._contexts[symbol] = context
             if parts is self._frame_parts:
                 return
 
@@ -1672,8 +1361,6 @@ class Scanner:
 
     def _enrich(self, symbol: str, md: MarketData, sig: Dict):
         """Live context that is not part of the scored row."""
-        sig['small_cap'] = symbol in self.fetcher.small_caps
-        sig['smallcap'] = sig['small_cap']      # eng-99: the demo risks less on them
         sig['btc_mom_7d'] = self._btc_momentum()                  # eng-100: the market regime (executor risk)
         sig.update(self.market_state)
         sig.update(self._shadow_coin(md))                         # eng-149: NR4 / NR7 / volatility regime (journal)
@@ -1682,7 +1369,7 @@ class Scanner:
         sig.update(self.ext.of(symbol))
         sig['kimchi_prem'] = self.ext.kimchi(symbol, self._price_of(symbol))   # eng-134: shadow only
         sig.update(self.fetcher.icebergs.features(symbol))
-        ctx = self.detector.context.get(symbol)
+        ctx = self._contexts.get(symbol)
         sig['coin_trend'] = ctx.trend if ctx is not None else None
         # ICT's daily bias: yesterday closed above the day before's high = bullish (the draw is the next buy-side
         # liquidity), below its low = bearish, inside = none (the 1h trend decides then)
@@ -1851,41 +1538,11 @@ class Scanner:
             logger.debug(f"BTC 5m for the beta residual: {e!r}")
             return []
 
-    async def _pd_enrich(self, symbol: str, sig: Dict) -> None:
-        """eng-159: the detector's features on the source's 24h baselines - the last 289 closed 5m candles (REST, once
-        per PUMP / DUMP START) + the 1m ring; the activation lead time found by the detector is kept."""
-        try:
-            from strategies import pd_features as pdf
-            k = await self.fetcher._fetch_klines('futures', symbol, '5m', 290, priority=1)
-            if not k:
-                raise ValueError(f'{symbol} 5m candles failed validation')
-            now = time.time() * 1000
-            m5 = [[int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[7]), float(x[10]), float(x[8])]
-                  for x in k or [] if int(x[6]) < now]
-            lead = sig.get('pd_activation_lead_s')
-            minutes = self._minute_candles(symbol)
-            feats = pdf.features(minutes, [], int(sig['direction']), [r[:7] for r in m5])
-            btc_m5 = await self._btc_m5()
-            feats.update(pdf.extras(m5, minutes, self._minute_candles('BTC/USDT:USDT'), int(sig['direction']), btc_m5))
-            if feats:
-                sig.update(feats)
-                sig['pd_activation_lead_s'] = lead
-            logger.info(f"PD features {symbol} {sig['setup']}: phase {sig.get('pd_phase')}, vol x{sig.get('pd_vol_ratio_5m', 0):.1f} "
-                        f"(cluster {sig.get('pd_vol_cluster')}), range x{sig.get('pd_range_ratio', 0):.1f} "
-                        f"(cluster {sig.get('pd_range_cluster')}), move3 {sig.get('pd_move3', 0):+.1%}, "
-                        f"breakout {sig.get('pd_breakout', 0):+.2%}, trades x{sig.get('pd_trades_ratio_5m', 0):.1f}, "
-                        f"vs 12h MA {sig.get('pd_price_vs_ma12h', 0):+.1%}, vs BTC {sig.get('pd_vs_btc', 0):+.1%} "
-                        f"(resid {sig.get('pd_vs_btc_resid', 0):+.1%}, beta {sig.get('pd_btc_beta', 0):.2f}), "
-                        f"rush z {sig.get('rush_z_30s', 0):.1f}, base {sig.get('pd_base_n')} x 5m")
-        except Exception as e:
-            logger.warning(f"PD features {symbol}: {e!r}")
-
     def _minute_candles(self, symbol: str):
         """FINAL futures 1m candles only: entry triggers are closes, and a running minute's close is just the live price."""
         md = self.market_data.get(symbol)
         if md is None:
-            # eng-158: a small cap's card is fed by the small-cap watch
-            return self.smallcap.minutes(symbol) if self.smallcap is not None else []
+            return []
         return [c for c in list(md.minute_klines) if c[0] <= md.minute_closed_until]
 
     PRICE_MAX_AGE_SEC = 60
@@ -1897,7 +1554,7 @@ class Scanner:
         """
         md = self.market_data.get(symbol)
         if md is None:
-            return self.smallcap.price(symbol) if self.smallcap is not None else None    # eng-158
+            return None
         now_ms = time.time() * 1000
         candidates = []
         if md.ticker_samples:
@@ -1998,16 +1655,24 @@ class Scanner:
                 logger.warning(f"Level maps failed: {e}", exc_info=True)
 
     def _live_levels(self, symbol: str) -> List[RawLevel]:
-        """Order-book walls standing >= 10s (hot coins only) and Hyperliquid large accounts' liquidation prices."""
+        """Fresh local book observations and selected-account Hyperliquid estimates for chart overlays."""
         depth = self.fetcher.depth.metrics(symbol) or {}
         out = self.positioning.hl_levels(symbol, self._price_of(symbol))
+        now_ms = int(time.time() * 1000)
+        for level in out:
+            level.source = 'hyperliquid_selected_accounts'
+            level.created_at = int(self.positioning.hl_ts * 1000)
+            level.updated_at = int(self.positioning.hl_ts * 1000)
         if depth.get('bid_wall'):
-            out.append(RawLevel(depth['bid_wall'], 'wall', 'bid wall', -1))
+            out.append(RawLevel(depth['bid_wall'], 'wall', 'bid wall', -1, source='binance_orderbook',
+                                created_at=now_ms, updated_at=now_ms))
         if depth.get('ask_wall'):
-            out.append(RawLevel(depth['ask_wall'], 'wall', 'ask wall', +1))
+            out.append(RawLevel(depth['ask_wall'], 'wall', 'ask wall', +1, source='binance_orderbook',
+                                created_at=now_ms, updated_at=now_ms))
         # Heatmap: resting liquidity that stayed in the book (not a flashed wall)
         for price, side, usd in self.fetcher.depth.liquidity_bands(symbol):
-            out.append(RawLevel(price, 'book', f"{'bid' if side > 0 else 'ask'} liquidity ${usd / 1e3:,.0f}k", -side, usd))
+            out.append(RawLevel(price, 'book', f"{'bid' if side > 0 else 'ask'} liquidity ${usd / 1e3:,.0f}k",
+                                -side, usd, source='binance_orderbook_heatmap', created_at=now_ms, updated_at=now_ms))
         return out
 
     def _plan_key(self, symbol: str) -> Optional[tuple]:
@@ -2101,7 +1766,7 @@ class Scanner:
             base_1h = [[t, g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4], sum(x[5] for x in g)]
                        for t, g in sorted(hours.items()) if len(g) == 4]
         candles_1h = forming(base_1h, 3_600_000)
-        # the two-sided scenario card (1h ladder; the same level code the probability model was trained with)
+        # the two-sided scenario card (1h ladder, descriptive geometric baseline)
         btc = self.market_data.get('BTC/USDT:USDT')
         btc_closes = [c[4] for c in btc.h1] if btc and btc.h1 else None
         scenario_inputs = self._scenario_context_inputs(symbol)
@@ -2122,7 +1787,8 @@ class Scanner:
                     (), None, self.macro.features(now * 1000), scenario_inputs['daily'],
                     scenario_inputs['hourly_30d'], symbol=symbol,
                     volume_24h=md.quote_volume_24h or None,
-                    btc_candles_1h=list(btc.h1) if btc_valid and btc else None)
+                    btc_candles_1h=list(btc.h1) if btc_valid and btc else None,
+                    raw_levels=raw, level_atr=atr)
                 if md.history_version != start_history_version or not self._scenario_history_ready(symbol):
                     scenario = None
                     scenario_reason = 'history_changed_during_calculation'
@@ -2201,26 +1867,6 @@ class Scanner:
                 logger.warning(f"Event risk refresh failed: {e!r}")
             await asyncio.sleep(120)
 
-    async def pools_loop(self):
-        """Per-strategy coin pools (pools.py), rebuilt every CONFIG.pools.refresh_sec off the loop."""
-        self.book.pool_of = self.pools.allows
-        await asyncio.sleep(120)                     # after the 1h candles and 24h volumes are in
-        while self._running:
-            try:
-                since = int((time.time() - CONFIG.pools.lookback_days * 86400) * 1000)
-                sector_map = await asyncio.to_thread(sectors.load)
-                results = await asyncio.to_thread(self.journal.coin_results, since) if self.journal else []
-                await asyncio.to_thread(self.pools.rebuild, dict(self.market_data), sector_map, results,
-                                        list(getattr(self.fetcher, 'market_volumes', None) or []))
-                sizes = {k: len(v) for k, v in self.pools.members.items()}
-                excl = sum(len(v) for v in self.pools.excluded.values())
-                logger.info(f"Coin pools rebuilt: {sizes}; {excl} coin x strategy pairs excluded by their results")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"Coin pools refresh failed: {e}")
-            await asyncio.sleep(CONFIG.pools.refresh_sec)
-
     async def macro_loop(self):
         """FRED macro context (US10Y, dollar index, Brent) for the scenario card, refreshed every 6h off the loop."""
         while self._running:
@@ -2257,7 +1903,6 @@ class Scanner:
                     self._agg_hist.pop(s, None)
                     self._quick_raw.pop(s, None)
                     self._context_sig.pop(s, None)
-                    self.detector.forget(s)
                 self._heavy_signature = None
                 await self.fetcher.restart_streams(list(self.market_data))
                 if added:
@@ -2325,16 +1970,11 @@ class Scanner:
                 # cpu: % of one core over the last minute (read once: a second call measures since the first)
                 cpu, rss = proc.cpu_percent(None), proc.memory_info().rss / 2**20
                 process = f", cpu {cpu:.0f}%, mem {rss:.0f}MB"
-            ctxs = [c for c in self.detector.context.values() if c is not None]
-            pairs = sum(1 for c in ctxs if getattr(c, 'smt_pair', None))
             failed = errors.health_text()
             import macro_calendar
             macro_bad = macro_calendar.coverage(time.time() * 1000)
             if macro_bad:
                 failed = (failed + '; ' if failed else '') + f"macro veto degraded: {macro_bad}"
-            blind = self.blind_text()
-            if blind:
-                failed = (failed + '; ' if failed else '') + f"history gate stopped: {blind}"
             gc_line = self.watchdog.gc_text()
             candle_history = self.fetcher.history_diagnostics()
             # the same reading for /api/health (external monitoring, the dashboard's health tab)
@@ -2353,8 +1993,6 @@ class Scanner:
                            'cpu_pct': cpu, 'rss_mb': rss,
                            'backfill': dict(getattr(self.fetcher, 'backfill_stats', {})),
                            'okx_flow_seed': dict(getattr(self.ext, 'okx_seed_stats', {})),
-                           'model_status': dict(getattr(self.journal, 'model_status', {})),
-                           'scenario_model_status': dict(__import__('scenarios').SCENARIO_MODEL_STATUS),
                            'raw_event_log': self.fetcher.raw_log.diagnostics(),
                            'depth_diagnostics': dict(self.fetcher.depth.diagnostics()),
                            'pool_metrics': dict(getattr(self, '_pool_metrics', {})),
@@ -2374,12 +2012,11 @@ class Scanner:
                        f"verified {bf.get('verified', 0)} failed {bf.get('failed', 0)}")
             logger.info(f"Health: tier0 {self.last_tier0_sec:.2f}s, scan {self.last_scan_sec:.2f}s "
                         f"(heavy {self.last_heavy_sec:.2f}s), books {len(self._hot)}{process}, "
-                        f"smt pairs {pairs}/{len(ctxs)}, 1m gaps patched {RESAMPLE_QUALITY['patched']} / dropped "
+                        f"1m gaps patched {RESAMPLE_QUALITY['patched']} / dropped "
                         f"{RESAMPLE_QUALITY['dropped']} (main process), streams " + ", ".join(rates)
                         + bf_text + (f"; {gc_line}" if gc_line else '') + (f"; {failed}" if failed else '')
                         + (f"; candle recovery {hr.get('recovered', 0)} verified / {hr.get('incomplete', 0)} partial / "
-                           f"{hr.get('failed', 0)} failed" if hr else '')
-                        + (f"; {self.smallcap.health()}" if self.smallcap is not None else ''))
+                           f"{hr.get('failed', 0)} failed" if hr else ''))
             if time.time() - last_memory >= 1800:
                 # where the memory sits (process classes + the bot's own structures), every 30 minutes (the walk holds
                 # the GIL for 1-2 s: it showed in the watchdog's thread stacks every 10 minutes)
@@ -2400,8 +2037,7 @@ class Scanner:
             return
         path = CONFIG.journal.state_path
         try:
-            state = {'saved_at': time.time(), 'book': self.book.state(), 'whales': self.fetcher.whales.state(),
-                     'fired_events': self.detector.state()}
+            state = {'saved_at': time.time(), 'book': self.book.state(), 'whales': self.fetcher.whales.state()}
             atomic_write(path, json.dumps(state).encode('utf-8'))
         except Exception as e:
             logger.warning(f"State save failed: {e}")
@@ -2416,7 +2052,6 @@ class Scanner:
                 state = json.load(f)
             self.book.load_state(state.get('book'), time.time())
             self.fetcher.whales.load_state(state.get('whales'))
-            self.detector.load_state(state.get('fired_events'), int(time.time() * 1000))
             open_cards = sum(1 for s in self.book.signals.values() if not s.finished)
             logger.info(f"State restored: {open_cards} open cards, {len(state.get('whales') or {})} whale histograms")
             self._state_loaded = True
@@ -2456,13 +2091,10 @@ class Scanner:
             parts.append(f"warm-up {int(warmup_left // 60)}:{int(warmup_left % 60):02d} (no signals yet)")
         return " | ".join(parts)
 
-    def _ml_status(self) -> Dict:
-        return {'ml_runtime': 'removed', 'regime': self.regime}
-
     CONFIRM_RU = {'flow': 'поток', 'spot': 'спот', 'oi': 'OI', 'orderflow': 'ордерфлоу', 'vsa': 'VSA',
                   'htf_zone': 'зона ст.ТФ', 'smt': 'SMT', 'killzone': 'килзона'}
     EVENT_RU = {'ENTRY': 'вход', 'ZONE': 'в зоне', 'TP1': 'TP1', 'TP2': 'TP2', 'TP3': 'TP3', 'SL': 'стоп',
-                'CLOSED': 'закрыта', 'INVALID': 'отменена', 'RESTOP': 'стоп перенесён', 'PARTIAL': 'половина зафиксирована', 'ADD': 'добавлен юнит'}
+                'CLOSED': 'закрыта', 'INVALID': 'отменена', 'RESTOP': 'стоп перенесён', 'PARTIAL': 'половина зафиксирована'}
 
     @staticmethod
     def _why_ru(reason: Optional[str]) -> str:
@@ -2559,9 +2191,6 @@ class Scanner:
                     text = f"Стоп перенесён на {px(lv['sl'])} ({lv.get('sl_src') or 'трейлинг'})\n{head}"
                 elif event == 'PARTIAL':
                     text = f"Половина позиции зафиксирована на +1R\n{head}"
-                elif event == 'ADD':
-                    text = (f"Добавлен юнит {len(s.units or [])} по {px(s.units[-1][0]) if s.units else px(s.last_price)}, "
-                            f"стоп всех юнитов {px(lv['sl'])}\n{head}")
                 else:
                     text = head
             self.notifier.send(event, title, text + "\n<i>механические правила, не совет</i>", card=self._card_key(s))

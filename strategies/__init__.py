@@ -1,8 +1,8 @@
 """Source-gated strategy registry.
 
-Legacy strategy modules remain in the checkout for forensic analysis, but the
-production router does not import or register them. A name such as ``wyckoff``
-or ``orb`` is not evidence that the implementation is the published method.
+The registry is deliberately empty. Remaining modules under this package are
+shared market-data and persisted-position helpers; removed playbooks are not
+available as runtime fallbacks.
 
 To admit a v2 strategy, add a reviewed ``SourceRecord`` with a primary URL and
 the exact rule fragment used by the implementation, then register the new
@@ -37,17 +37,6 @@ def entry_levels_for(plan: dict, entry: float, extreme, direction: int):
         raise ValueError(f"unregistered or unverified playbook: {plan.get('setup') or plan.get('strategy')}")
     levels = strategy.entry_levels(plan, entry, extreme, direction)
     return finalize_card_levels(plan, levels, direction)
-
-
-def unknown_names() -> Dict[str, list]:
-    """Return legacy mode-table names that have no v2 registered strategy."""
-    from strategies import bias, confirm, regime
-    known = set(STRATEGIES)
-    tables = {'regime.TREND_MODES': regime.TREND_MODES, 'regime.RANGE_MODES': regime.RANGE_MODES,
-              'bias.TREND': bias.TREND, 'bias.WITH_BIAS': bias.WITH_BIAS,
-              'bias.RANGE': bias.RANGE, 'bias.EXEMPT': bias.EXEMPT, 'bias.DAILY': bias.DAILY,
-              'confirm.OI_EXPECT': tuple(confirm.OI_EXPECT)}
-    return {k: sorted(set(v) - known) for k, v in tables.items() if set(v) - known}
 
 
 __all__ = [

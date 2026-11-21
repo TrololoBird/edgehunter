@@ -1,23 +1,10 @@
-"""
-Price primitives of the strategies (strategies/): the leg (find_impulse: its end on the last 12h of 15m candles, its
-start searched back over 15m and then 1h history until price was last beyond the end, its timeframe by duration 15m /
-1h / 4h and checked in that timeframe's ATR), Fibonacci / retracement of a leg, the leg's own levels (fib, anchored
-VWAP), resampling 1m candles, the structure-shift trigger on closed lower-timeframe candles, the spring's volume test,
-and the journal's replay of an entry on 1m candles (simulate: manual fill, SL first on a tie; r_be = the same trade with
-the stop moved to the entry once TP1 traded, exited at TP2).
-
-LTF trigger (market structure shift): after the extreme made inside the zone, a candle closes beyond the highest high
-(lowest low for shorts) of the `ltf_break_lookback` candles up to that extreme, while net taker flow of the last
-`ltf_flow_candles` candles after the extreme agrees (the selling into a low is what was absorbed there, not a vote
-against the shift).
-"""
+"""Price and candle utilities shared by analytics, risk checks, and journal replay."""
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import polars as pl
 
 from config import CONFIG
-from zones import RawLevel, vwap
 
 CONTINUATION, REVERSAL = 'continuation', 'reversal'
 MINUTE_MS = 60_000
@@ -206,28 +193,6 @@ def retracement_of(impulse: Dict[str, float], price: float) -> float:
     return direction * (impulse['end'] - price) / impulse['size']
 
 
-def fib_price(impulse: Dict[str, float], ratio: float) -> float:
-    """Retracement level `ratio` of the leg (0 = end, 1 = start); negative ratios lie beyond the end."""
-    direction = 1 if impulse['end'] > impulse['start'] else -1
-    return impulse['end'] - direction * ratio * impulse['size']
-
-
-def _leg_levels(df: pl.DataFrame, impulse: Dict[str, float], far_side: Optional[float]) -> List[RawLevel]:
-    """Card-specific levels: the leg's Fibonacci levels, a range's far side, VWAP anchored at the leg's start."""
-    cfg = CONFIG.levels
-    out = [RawLevel(fib_price(impulse, r), 'fib', f"fib {r:g}") for r in (0.382, 0.5, 0.618, 0.786)]
-    out += [RawLevel(fib_price(impulse, 1.0 - r), 'fib', f"fib ext {r:g}") for r in cfg.continuation_targets if r > 1.0]
-    if far_side:
-        out.append(RawLevel(far_side, 'range', 'range edge'))
-    cols = ['timestamp', 'open', 'high', 'low', 'close', 'quote_volume']
-    if 'volume' in df.columns:
-        rows = [list(r[:6]) + [None, r[6]] for r in df.select(cols + ['volume']).rows()]     # [.., quote, -, base]
-    else:
-        rows = df.select(cols).rows()
-    out += vwap(rows, impulse['start_ts'], 'VWAP leg')
-    return out
-
-
 def reached_after(candles: Sequence[Sequence[float]], end_ts: int, end: float, direction: int) -> float:
     """
     Furthest price in the trade's direction (+1: highest) reached after a reversed leg's end, from candles
@@ -347,7 +312,7 @@ def ltf_trigger(candles: Sequence[Sequence[float]], direction: int, since_ms: in
         if direction * (close - level) <= 0:
             continue
         if confirmations > 1:
-            from strategies.prizrak import full_body_beyond
+            from core.card_rules import full_body_beyond
             start = i - confirmations + 1
             if start < extreme_idx + 1 or not all(full_body_beyond(usable[j], level, direction)
                                                    for j in range(start, i + 1)):

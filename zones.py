@@ -87,6 +87,24 @@ STRUCTURE_KINDS = ('swing_15m', 'swing_1h', 'flip_1h', 'swing_1d', 'swing_1w', '
                    'breaker_15m', 'breaker_1h', 'breaker_4h', 'breaker_1d', 'breaker_1w')
 
 
+def layer_for_kind(kind: str) -> str:
+    """Classify a level by evidence source, keeping events separate from live depth and estimates."""
+    if kind in ('poc', 'va', 'hvn', 'lvn', 'vwap'):
+        return 'volume'
+    if kind in ('wall', 'book'):
+        return 'orderbook'
+    if kind == 'liq_hit':
+        return 'observed_events'
+    if kind == 'liq_hl':
+        return 'external_estimates'
+    if kind in ('round', 'liq_est', 'fib'):
+        return 'model'
+    if kind in ('range', 'pdhl', 'pmhl', 'year', 'htf', 'open', 'equal') or \
+            kind.startswith(('swing_', 'flip_', 'fvg_', 'ob_', 'breaker_', 'bpr_')):
+        return 'structure'
+    return 'unclassified'
+
+
 @dataclass
 class RawLevel:
     price: float
@@ -100,10 +118,29 @@ class RawLevel:
     body: Optional[float] = None
     # audit D09: a swing a later WICK traded through (no close beyond: still an S/R level, but its stops were taken)
     swept: bool = False
-    # Prizrak telemetry: a POC may be used as a fresh first-touch limit only when this count is >= 4 and no reaction
-    # has been recorded.  Existing sources leave these fields at their conservative defaults.
-    touch_count: int = 0
-    fresh: bool = False
+    layer: str = ''
+    timeframe: str = ''
+    source: str = ''
+    created_at: int = 0
+    updated_at: int = 0
+    status: str = ''
+    closes_beyond_1h: int = 0
+    last_touch_at: int = 0
+    id: str = ''
+
+    def __post_init__(self):
+        self.layer = self.layer or layer_for_kind(self.kind)
+        if not self.timeframe:
+            suffix = self.kind.rsplit('_', 1)[-1]
+            self.timeframe = suffix if suffix in ('15m', '1h', '4h', '1d', '1w') else ''
+        if not self.source:
+            self.source = {'orderbook': 'exchange_orderbook', 'observed_events': 'exchange_event',
+                           'external_estimates': 'external_account_data', 'model': 'derived_model',
+                           'volume': 'ohlcv_estimate', 'structure': 'ohlcv_structure'}.get(self.layer, 'unknown')
+        self.created_at = self.created_at or int(self.ts or 0)
+        self.updated_at = self.updated_at or self.created_at
+        self.status = self.status or ('swept' if self.swept else 'intact')
+        self.id = self.id or f'{self.kind}:{self.timeframe}:{self.created_at}:{self.price:.12g}:{self.side}'
 
 
 @dataclass
@@ -119,6 +156,8 @@ class Zone:
     # takes only its own levels' edges, see geometry.htf_zones)
     parts: List[Tuple[str, float, float, float, bool]] = field(default_factory=list)
     origin: int = 0        # id() of the zone this one was trimmed from (geometry.htf_zones), 0 = itself
+    layer_scores: Dict[str, float] = field(default_factory=dict)
+    records: List[Dict] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -126,16 +165,38 @@ class Zone:
 
     def as_dict(self) -> Dict:
         return {'price': self.price, 'lo': self.lo, 'hi': self.hi, 'kinds': self.kinds, 'label': self.label,
-                'strength': round(self.strength, 2), 'ts': self.ts}
+                'strength': round(self.strength, 2), 'ts': self.ts,
+                'layer_scores': {k: round(v, 2) for k, v in self.layer_scores.items()},
+                'layers': sorted({r['layer'] for r in self.records}), 'records': self.records}
 
 
 def _weights() -> Dict[str, float]:
     return {k: float(w) for k, w in CONFIG.zones.weights}
 
 
+def layer_scores_for_records(records: Sequence[Dict]) -> Dict[str, float]:
+    """Return descriptive per-layer confluence while deduplicating exact price events."""
+    weights = _weights()
+    events: Dict[str, Dict[Tuple[int, float], Dict[str, float]]] = {}
+    for r in records:
+        kind, layer = r['type'], r.get('layer') or layer_for_kind(r['type'])
+        ev = events.setdefault(layer, {}).setdefault((r['side'], round(r['price'], 12)), {})
+        w = weights.get(kind, 0.5)
+        ev[kind] = min(ev.get(kind, 0.0) + w, 2 * w)
+    scores = {}
+    for layer, events_by_price in events.items():
+        per_kind: Dict[str, float] = {}
+        for kinds_at_price in events_by_price.values():
+            kind = max(kinds_at_price, key=lambda k: kinds_at_price[k])
+            per_kind[kind] = per_kind.get(kind, 0.0) + kinds_at_price[kind]
+        scores[layer] = sum(min(total, 2 * weights.get(kind, 0.5)) for kind, total in per_kind.items())
+    return scores
+
+
 # ---------------------------------------------------------------------------------------------------- sources
 
-def swings(candles: Sequence[Sequence[float]], width: int, kind: str, tf: str) -> List[RawLevel]:
+def swings(candles: Sequence[Sequence[float]], width: int, kind: str, tf: str,
+           include_broken: bool = False) -> List[RawLevel]:
     """
     Fractal swing highs / lows of [ts, o, h, l, c, ...] candles that are still intact: no later candle CLOSED beyond
     them (a broken swing is no longer where stops rest; wicks through it are sweeps and keep it alive).
@@ -164,29 +225,72 @@ def swings(candles: Sequence[Sequence[float]], width: int, kind: str, tf: str) -
     for i in range(width, n - width):
         h, l = candles[i][2], candles[i][3]
         around = candles[i - width:i] + candles[i + 1:i + 1 + width]
+        confirm_idx = i + width
+        step_ms = {'15m': 15 * 60_000, '1h': HOUR_MS, '4h': 4 * HOUR_MS,
+                   '1d': DAY_MS, '1w': WEEK_MS}.get(tf)
+        if step_ms is None and confirm_idx > 0:
+            step_ms = int(candles[confirm_idx][0] - candles[confirm_idx - 1][0])
+        formed_at = int(candles[confirm_idx][0]) + int(step_ms or 0)
+
+        def close_count(level: float, direction: int) -> int:
+            from core.card_rules import full_body_beyond
+            count = 0
+            for candle in candles[confirm_idx + 1:]:
+                if full_body_beyond(candle, level, direction):
+                    count += 1
+                else:
+                    count = 0
+            return count
+
         if all(c[2] < h for c in around):
             if max_after[i + 1] <= h:
+                wick_crosses = [c for c in candles[i + 1:] if c[2] > h]
+                touched_at = max((int(c[0]) for c in wick_crosses), default=0)
                 out.append(RawLevel(h, kind, f"{tf} high", +1, ts=int(candles[i][0]),
-                                    body=max(candles[i][1], candles[i][4]), swept=hi_after[i + 1] > h))
+                                    body=max(candles[i][1], candles[i][4]), swept=hi_after[i + 1] > h,
+                                    created_at=formed_at, updated_at=max(formed_at, touched_at),
+                                    last_touch_at=touched_at,
+                                    closes_beyond_1h=close_count(h, +1) if tf == '1h' else 0))
                 if hi_after[i + 1] > h and (hi_after[i + 1], +1) not in pierced:
                     pierced.add((hi_after[i + 1], +1))
                     # eng-150 (plan 4.5): a false pierce's extreme holds the new stops
                     extreme_idx = hi_after_idx[i + 1]
                     out.append(RawLevel(hi_after[i + 1], kind, f"{tf} high (pierce)", +1,
-                                        ts=int(candles[extreme_idx][0]) if extreme_idx is not None else 0))
+                                        ts=int(candles[extreme_idx][0]) if extreme_idx is not None else 0,
+                                        created_at=formed_at))
+            elif include_broken:
+                out.append(RawLevel(h, kind, f"{tf} high", +1, ts=int(candles[i][0]),
+                                    body=max(candles[i][1], candles[i][4]), created_at=formed_at,
+                                    status='broken', closes_beyond_1h=close_count(h, +1) if tf == '1h' else 0))
+                if flip and last > h:
+                    out.append(RawLevel(h, f"flip_{tf}", f"{tf} S/R flip", -1, ts=int(candles[i][0]),
+                                        body=max(candles[i][1], candles[i][4]), created_at=formed_at))
             elif flip and last > h:
                 # eng-150 (plan 4.5): closed through and still above = the old resistance is support (S/R flip)
                 out.append(RawLevel(h, f"flip_{tf}", f"{tf} S/R flip", -1, ts=int(candles[i][0]),
                                     body=max(candles[i][1], candles[i][4])))
         if all(c[3] > l for c in around):
             if min_after[i + 1] >= l:
+                wick_crosses = [c for c in candles[i + 1:] if c[3] < l]
+                touched_at = max((int(c[0]) for c in wick_crosses), default=0)
                 out.append(RawLevel(l, kind, f"{tf} low", -1, ts=int(candles[i][0]),
-                                    body=min(candles[i][1], candles[i][4]), swept=lo_after[i + 1] < l))
+                                    body=min(candles[i][1], candles[i][4]), swept=lo_after[i + 1] < l,
+                                    created_at=formed_at, updated_at=max(formed_at, touched_at),
+                                    last_touch_at=touched_at,
+                                    closes_beyond_1h=close_count(l, -1) if tf == '1h' else 0))
                 if lo_after[i + 1] < l and (lo_after[i + 1], -1) not in pierced:
                     pierced.add((lo_after[i + 1], -1))
                     extreme_idx = lo_after_idx[i + 1]
                     out.append(RawLevel(lo_after[i + 1], kind, f"{tf} low (pierce)", -1,
-                                        ts=int(candles[extreme_idx][0]) if extreme_idx is not None else 0))
+                                        ts=int(candles[extreme_idx][0]) if extreme_idx is not None else 0,
+                                        created_at=formed_at))
+            elif include_broken:
+                out.append(RawLevel(l, kind, f"{tf} low", -1, ts=int(candles[i][0]),
+                                    body=min(candles[i][1], candles[i][4]), created_at=formed_at,
+                                    status='broken', closes_beyond_1h=close_count(l, -1) if tf == '1h' else 0))
+                if flip and last < l:
+                    out.append(RawLevel(l, f"flip_{tf}", f"{tf} S/R flip", +1, ts=int(candles[i][0]),
+                                        body=min(candles[i][1], candles[i][4]), created_at=formed_at))
             elif flip and last < l:
                 out.append(RawLevel(l, f"flip_{tf}", f"{tf} S/R flip", +1, ts=int(candles[i][0]),
                                     body=min(candles[i][1], candles[i][4])))
@@ -202,7 +306,7 @@ def equal_pools(levels: List[RawLevel], candles: Sequence[Sequence[float]], atr:
     tol = equal_tolerance(symbol, candles[-1][4], atr) if candles else CONFIG.zones.equal_tolerance_atr * atr
     out: List[RawLevel] = []
     for side in (+1, -1):
-        same = sorted((l for l in levels if l.side == side), key=lambda l: l.price)
+        same = sorted((l for l in levels if l.side == side and l.status != 'broken'), key=lambda l: l.price)
         group: List[RawLevel] = []
         for level in same + [None]:
             if level is not None and group and level.price - group[0].price <= tol:
@@ -279,9 +383,9 @@ def htf_swings(candles_1d: Optional[Sequence[Sequence[float]]], candles_1w: Opti
     d1 = [c for c in (candles_1d or []) if c[0] + DAY_MS <= now_ms]
     w1 = [c for c in (candles_1w or []) if c[0] + WEEK_MS <= now_ms]
     if len(d1) >= 7:
-        out += swings(d1[-250:], 3, 'swing_1d', '1d')
+        out += swings(d1[-250:], 3, 'swing_1d', '1d', include_broken=True)
     if len(w1) >= 5:
-        out += swings(w1[-104:], 2, 'swing_1w', '1w')
+        out += swings(w1[-104:], 2, 'swing_1w', '1w', include_broken=True)
     if d1:
         import datetime as _dt
         now = _dt.datetime.fromtimestamp(now_ms / 1000, _dt.timezone.utc)
@@ -361,7 +465,9 @@ def day_levels(candles_1h: Sequence[Sequence[float]], now_ms: float, with_ts: bo
     if len(cur) >= 3:
         span(cur, 'day high', 'day low', 0)
     for name, start, end in session_windows(now_ms):
-        span([c for c in candles_1h if start <= c[0] < end], f"{name} high", f"{name} low", end)
+        session = complete_period(candles_1h, start, end, HOUR_MS)
+        if session:
+            span(session, f"{name} high", f"{name} low", end)
     # eng-147: a previous day / week extreme the price has already traded through since (a wick is enough: its
     # stops are gone) is still drawn, but it is no pool to hide a stop behind and no liquidity to target
     pierces: List[Tuple[RawLevel, int]] = []
@@ -386,9 +492,13 @@ def day_levels(candles_1h: Sequence[Sequence[float]], now_ms: float, with_ts: bo
 
 def mark_swept(level: 'RawLevel', candles: Sequence[Sequence[float]]) -> None:
     """eng-147: flags `level` swept when any of `candles` wicked beyond it on its side."""
-    if level.side > 0 and any(c[2] > level.price for c in candles) or \
-            level.side < 0 and any(c[3] < level.price for c in candles):
+    crossed = [c for c in candles if (level.side > 0 and c[2] > level.price) or
+               (level.side < 0 and c[3] < level.price)]
+    if crossed:
         level.swept = True
+        level.status = 'swept'
+        level.last_touch_at = max(int(c[0]) for c in crossed)
+        level.updated_at = max(level.updated_at, level.last_touch_at)
 
 
 def swept_zone(z: 'Zone', kinds) -> bool:
@@ -411,12 +521,24 @@ def volume_profile(candles: Sequence[Sequence[float]], atr: float, tag: str) -> 
     step = atr / cfg.profile_buckets_per_atr
     lo = min(c[3] for c in candles)
     hi = max(c[2] for c in candles)
-    n = int((hi - lo) / step) + 1
+    span_buckets = (hi - lo) / step
+    nearest = round(span_buckets)
+    if math.isclose(span_buckets, nearest, rel_tol=1e-12, abs_tol=1e-12):
+        span_buckets = float(nearest)
+    n = int(span_buckets) + 1
     if n < 5 or n > 5000:
         return []
+
+    def bucket(price: float) -> int:
+        offset = (price - lo) / step
+        nearest = round(offset)
+        if math.isclose(offset, nearest, rel_tol=1e-12, abs_tol=1e-12):
+            offset = float(nearest)
+        return min(n - 1, max(0, int(offset)))
+
     vol = [0.0] * n
     for c in candles:
-        a, b = int((c[3] - lo) / step), int((c[2] - lo) / step)
+        a, b = bucket(c[3]), bucket(c[2])
         share = c[5] / (b - a + 1)
         for k in range(a, b + 1):
             vol[k] += share
@@ -426,7 +548,6 @@ def volume_profile(candles: Sequence[Sequence[float]], atr: float, tag: str) -> 
     center = lambda k: lo + (k + 0.5) * step  # noqa: E731
     poc = max(range(n), key=vol.__getitem__)
     poc_level = RawLevel(center(poc), 'poc', f"POC {tag}")
-    poc_level.touch_count = sum(1 for c in candles if c[3] <= poc_level.price <= c[2])
     out = [poc_level]
 
     a = b = poc
@@ -470,36 +591,23 @@ def volume_profile(candles: Sequence[Sequence[float]], atr: float, tag: str) -> 
     return out
 
 
-def accumulation_poc(candles: Sequence[Sequence[float]], base_lo: float, base_hi: float, atr: float,
-                     min_touches: int = 4) -> Optional[RawLevel]:
-    """Return a Prizrak POC only after a four-touch base and a full-body exit from it.
-
-    The profile arithmetic lives in ``strategies.prizrak`` so replay and live map builders share the same definition.
-    This helper returns a normal ``RawLevel`` and therefore remains compatible with the existing merge/zone contract;
-    callers decide whether the level is still fresh before allowing a limit entry.
-    """
-    from strategies.prizrak import accumulation_poc as _accumulation_poc
-    result = _accumulation_poc(candles, base_lo, base_hi, atr, min_touches=min_touches)
-    if not result:
-        return None
-    return RawLevel(result['poc'], 'poc', 'Prizrak accumulation POC',
-                    ts=int(result['exit_ts']), touch_count=int(result['touch_count']),
-                    fresh=bool(result.get('fresh')))
-
-
 def estimated_liquidations(candles_1h: Sequence[Sequence[float]], oi_1h: Sequence[Tuple[int, float]],
                            atr: float, symbol: Optional[str] = None) -> List[RawLevel]:
     """
-    Estimated liquidation clusters from 1h OI changes (see the module docstring). `oi_1h` is OI in COINS (contracts x
-    contract size): OI in USD rises with the price alone and read every rally as new positions. Clusters are kept in
-    coins; the sizes returned are USD at the last close.
+    Estimated liquidation clusters from hourly OI changes (see the module docstring). `oi_1h` contains period-end OI
+    snapshots in COINS (contracts x contract size); the latest snapshot mapped to each hour is used. OI in USD rises
+    with the price alone and would read every rally as new positions. Clusters are kept in coins; the sizes returned
+    are USD at the last close.
     """
     cfg = CONFIG.zones
     if len(candles_1h) < 10 or len(oi_1h) < 10 or not atr:
         return []
-    # openInterestHist timestamps are period END times: OI at the close of the candle opened one hour earlier.
-    # Reject ambiguous duplicate period observations rather than letting the last row win silently.
-    oi_at: Dict[int, float] = {}
+    # openInterestHist timestamps are period END times. The configured source
+    # is 15m, so several observations can belong to one 1h candle. Map each
+    # observation to the candle whose close includes it and retain the latest
+    # observation in that hour. Subtracting a full hour only works when the
+    # API timestamp lands exactly on an hour boundary.
+    oi_at: Dict[int, Tuple[int, float]] = {}
     ambiguous: set = set()
     for sample_ts, sample_oi in oi_1h:
         try:
@@ -507,14 +615,16 @@ def estimated_liquidations(candles_1h: Sequence[Sequence[float]], oi_1h: Sequenc
             sample_oi = float(sample_oi)
         except (TypeError, ValueError, OverflowError):
             continue
-        if not math.isfinite(raw_ts) or not raw_ts.is_integer() or not math.isfinite(sample_oi) or sample_oi <= 0:
+        if raw_ts <= 0 or not math.isfinite(raw_ts) or not raw_ts.is_integer() or \
+                not math.isfinite(sample_oi) or sample_oi <= 0:
             continue
         sample_ts = int(raw_ts)
-        candle_ts = sample_ts - HOUR_MS
-        if candle_ts in oi_at:
+        candle_ts = (sample_ts - 1) // HOUR_MS * HOUR_MS
+        previous = oi_at.get(candle_ts)
+        if previous is None or sample_ts > previous[0]:
+            oi_at[candle_ts] = (sample_ts, sample_oi)
+        elif sample_ts == previous[0]:
             ambiguous.add(candle_ts)
-        else:
-            oi_at[candle_ts] = sample_oi
     for candle_ts in ambiguous:
         oi_at.pop(candle_ts, None)
     # Apply only model inputs; without account-level positions this cannot
@@ -550,7 +660,8 @@ def estimated_liquidations(candles_1h: Sequence[Sequence[float]], oi_1h: Sequenc
             prev_oi = None
             clusters.clear()
         prev_candle_ts = candle_ts
-        oi = None if candle_ts in ambiguous else oi_at.get(candle_ts)
+        observed = None if candle_ts in ambiguous else oi_at.get(candle_ts)
+        oi = observed[1] if observed is not None else None
         # Price-based invalidation remains observable even when OI itself is
         # absent for this candle.
         for key in [k for k in clusters if (k[1] > 0 and c[3] <= (k[0] + 1) * step) or
@@ -611,17 +722,21 @@ def observed_liquidations(events: Iterable[Tuple[float, float, float, int]], atr
     step = atr / 2
     buckets: Dict[int, float] = {}
     bankr: Dict[int, float] = {}
+    bucket_times: Dict[int, Tuple[float, float]] = {}
     for event in events:
         ts, price, usd = event[0], event[1], event[2]
         if now_ms - ts <= DAY_MS and price:
             k = int(price / step)
             buckets[k] = buckets.get(k, 0.0) + usd
+            first, last = bucket_times.get(k, (float(ts), float(ts)))
+            bucket_times[k] = (min(first, float(ts)), max(last, float(ts)))
             if len(event) > 4 and event[4] in BANKRUPTCY_PRICE_VENUES:
                 bankr[k] = bankr.get(k, 0.0) + usd
     # audit E02: Bybit (and OKX) report the BANKRUPTCY price of a liquidated position, not where the order traded: a
     # bucket made mostly of those events is labelled so (the level is where positions went bankrupt, not a fill)
     return [RawLevel((k + 0.5) * step, 'liq_hit', f"liq {_usd(usd)}" + (" (bankruptcy px)" if bankr.get(k, 0.0) > usd / 2 else ""),
-                     0, usd)
+                     0, usd, created_at=int(bucket_times[k][0]), updated_at=int(bucket_times[k][1]),
+                     source='public_liquidation_feed')
             for k, usd in buckets.items() if usd >= CONFIG.zones.liq_observed_min_usd]
 
 
@@ -889,8 +1004,8 @@ def build_raw(candles_15m: Sequence[Sequence[float]], candles_1h: Sequence[Seque
     `candles_4d`: 4 days of 5m candles for the 4-day volume profile (1h candles are too coarse for it).
     """
     cfg = CONFIG.zones
-    s15 = swings(candles_15m, cfg.swing_width_15m, 'swing_15m', '15m')
-    s1h = swings(candles_1h, cfg.swing_width_1h, 'swing_1h', '1h')
+    s15 = swings(candles_15m, cfg.swing_width_15m, 'swing_15m', '15m', include_broken=True)
+    s1h = swings(candles_1h, cfg.swing_width_1h, 'swing_1h', '1h', include_broken=True)
     today = int(now_ms) // DAY_MS * DAY_MS
     levels = s15 + s1h
     levels += equal_pools(s15 + s1h, candles_15m, atr, symbol, history=candles_1h)
@@ -899,7 +1014,8 @@ def build_raw(candles_15m: Sequence[Sequence[float]], candles_1h: Sequence[Seque
     levels += volume_profile(candles_4d or candles_1h, atr, '4d')
     levels += volume_profile(candles_15m, atr, '24h')
     levels += naked_daily_pocs(day_pocs or (), candles_1h)
-    levels += estimated_liquidations(candles_1h, oi_1h, atr, symbol)
+    if cfg.liq_est_enabled:
+        levels += estimated_liquidations(candles_1h, oi_1h, atr, symbol)
     levels += observed_liquidations(liq_events, atr, now_ms)
     levels += vwap(candles_15m, today, 'VWAP day')
     # ICT / SMC zones of every timeframe the bot holds: 15m (last day), 1h (8 days), 4h (from the 1h candles) and the
@@ -942,7 +1058,8 @@ def _span(l: RawLevel) -> Tuple[float, float]:
     return min(b, l.price), max(b, l.price)
 
 
-def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None) -> List[Zone]:
+def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
+          include_broken: bool = False) -> List[Zone]:
     """
     Levels whose body-to-wick spans overlap - or lie closer than the typical pierce of their kind (p50, pierce.py:
     price treats them as one place) - become one zone spanning all of them (classic S/R zones: the region where
@@ -996,15 +1113,26 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None) 
         for l in ordered:
             if l.label not in labels:
                 labels.append(l.label)
+        records = [{'id': l.id, 'type': l.kind, 'layer': l.layer, 'timeframe': l.timeframe,
+                    'source': l.source, 'created_at': l.created_at, 'updated_at': l.updated_at,
+                    'status': l.status, 'closes_beyond_1h': l.closes_beyond_1h,
+                    'last_touch_at': l.last_touch_at, 'price': l.price, 'lo': _span(l)[0], 'hi': _span(l)[1],
+                    'side': l.side, 'label': l.label} for l in group]
+        layer_scores = layer_scores_for_records(records)
         zones.append(Zone(price, min(_span(l)[0] for l in group), max(_span(l)[1] for l in group),
                           sorted(per_kind, key=lambda k: -per_kind[k]), labels, strength,
                           min((int(l.ts) for l in group if l.ts), default=0),
-                          [(l.kind, l.price, *_span(l), l.swept) for l in group]))
+                          [(l.kind, l.price, *_span(l), l.swept) for l in group],
+                          layer_scores=layer_scores, records=records))
 
     group_hi = float('-inf')
-    max_w = CONFIG.zones.max_merge_atr * atr if atr and atr > 0 else float('inf')
-    levels = list(levels)
-    wide = [l for l in levels if _span(l)[1] - _span(l)[0] > max_w]
+    cfg = CONFIG.zones
+    max_atr_w = cfg.max_merge_atr * atr if atr and atr > 0 else float('inf')
+    def max_width(level_lo: float, level_hi: float) -> float:
+        ref = max((level_lo + level_hi) / 2, 0.0)
+        return min(max_atr_w, cfg.max_merge_pct * ref) if ref else max_atr_w
+    levels = [l for l in levels if include_broken or l.status != 'broken']
+    wide = [l for l in levels if _span(l)[1] - _span(l)[0] > max_width(*_span(l))]
     for l in wide:
         # eng-74: a level wider than a zone may be stays its own zone and absorbs nothing
         group = [l]
@@ -1021,7 +1149,7 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None) 
         # zone covering half the chart (live eng-27: ETH's PWL + EQL + PDL + estimates 3%+ wide)
         top = max([hi] + [_span(x)[1] for x in group])
         inside = bool(group) and lo <= max(_span(x)[1] for x in group)     # overlaps a level already in the zone
-        if group and ((lo - group_hi > gap and not inside) or top - group_lo > max_w):
+        if group and ((lo - group_hi > gap and not inside) or top - group_lo > max_width(group_lo, top)):
             close_group()
             group, group_hi = [], float('-inf')
         if not group:

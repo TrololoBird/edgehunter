@@ -3,11 +3,12 @@ import asyncio
 import time
 import ccxt
 import polars as pl
+from types import SimpleNamespace
 
 from sqlsafe import identifier
 from security import safe_urlopen
 from strategies.base import validate_card_levels
-from journal import EXTRA_COLUMNS, shrinkage_upper, wilson_upper
+from journal import EXTRA_COLUMNS
 from depth import BookState, DepthBook
 from extdata import okx_completed_bucket, okx_taker_rows
 from levels import simulate
@@ -19,7 +20,6 @@ from data_quality import QualityState
 from extdata import ExternalData
 from core.quant_gate import scenario_gate
 from signal_book import SignalBook, TrackedSignal
-import pumps
 from iceberg import IcebergDetector
 from history_coverage import coverage as candle_coverage
 from history_coverage import TF_MS
@@ -1274,6 +1274,90 @@ def test_zone_center_uses_the_same_deduplicated_event_weights_as_strength(monkey
     assert zones[0].price == pytest.approx(10.1)
 
 
+def test_zone_layers_keep_source_composition_separate(monkeypatch):
+    import pierce
+    from zones import RawLevel, merge
+
+    monkeypatch.setattr(pierce, 'model', lambda: None)
+    zone, = merge([
+        RawLevel(100.0, 'swing_1h', 'hourly swing', +1),
+        RawLevel(100.0, 'poc', 'profile POC'),
+        RawLevel(100.0, 'round', 'round reference', +1),
+    ], atr=1.0)
+    assert zone.layer_scores == {'structure': 1.0, 'volume': 1.0, 'model': 1.0}
+    view = zone.as_dict()
+    assert set(view['layers']) == {'structure', 'volume', 'model'}
+    assert {row['layer'] for row in view['records']} == {'structure', 'volume', 'model'}
+
+
+def test_merged_point_zones_respect_atr_and_price_width_limits():
+    hypothesis = pytest.importorskip('hypothesis')
+    strategies = hypothesis.strategies
+    from unittest.mock import patch
+    import pierce
+    from zones import RawLevel, merge
+
+    @hypothesis.given(strategies.lists(
+        strategies.floats(min_value=10, max_value=100_000, allow_nan=False, allow_infinity=False),
+        min_size=1, max_size=80))
+    def property_check(prices):
+        atr = 100.0
+        levels = [RawLevel(price, 'swing_15m', f'point {i}', +1) for i, price in enumerate(prices)]
+        with patch.object(pierce, 'model', return_value=None):
+            zones = merge(levels, atr=atr)
+        for zone in zones:
+            limit = min(CONFIG.zones.max_merge_atr * atr,
+                        CONFIG.zones.max_merge_pct * ((zone.lo + zone.hi) / 2))
+            assert zone.hi - zone.lo <= limit + 1e-8
+
+    property_check()
+
+
+def test_scenario_ladder_reports_in_air_without_a_synthetic_zone():
+    from scenarios import ladder
+    from zones import Zone
+
+    zones = [Zone(130.0, 129.0, 131.0, strength=3.0, labels=['upper']),
+             Zone(70.0, 69.0, 71.0, strength=3.0, labels=['lower'])]
+    result = ladder(zones, price=100.0, atr=10.0)
+    assert result['price_state'] == 'in_air'
+    assert result['reaction'] is None
+    assert result['distance_above_atr'] == pytest.approx(2.9)
+    assert result['distance_below_atr'] == pytest.approx(2.9)
+
+
+def test_sweep_pools_share_swing_candidates_and_wait_for_two_hourly_body_closes():
+    from strategies.structure import _swings_with_ts
+    from zones import HOUR_MS
+
+    rows = [[i * HOUR_MS, open_, high, low, close] for i, (open_, high, low, close) in enumerate(
+        [(7.0, 8.0, 6.0, 7.0), (8.0, 9.0, 6.5, 8.0), (9.0, 10.0, 7.0, 9.0),
+         (8.0, 9.0, 6.5, 8.0), (7.0, 8.0, 6.0, 7.0), (10.5, 12.0, 10.5, 11.0),
+         (11.0, 12.5, 10.8, 11.5)])]
+    once = _swings_with_ts(rows[:6], width=2, bar_ms=HOUR_MS)
+    twice = _swings_with_ts(rows, width=2, bar_ms=HOUR_MS)
+    assert any(price == 10.0 and side == +1 for price, side, _, _ in once)
+    assert not any(price == 10.0 and side == +1 for price, side, _, _ in twice)
+
+
+def test_sweep_equal_pool_candidates_survive_one_hourly_body_close(monkeypatch):
+    import strategies.structure as structure
+    from zones import HOUR_MS
+
+    rows = [[i * HOUR_MS, open_, high, low, close] for i, (open_, high, low, close) in enumerate(
+        [(7.0, 8.0, 6.0, 7.0), (8.0, 9.0, 6.5, 8.0), (9.0, 10.0, 7.0, 9.0),
+         (8.0, 9.0, 6.5, 8.0), (7.0, 8.0, 6.0, 7.0), (10.5, 12.0, 10.5, 11.0)])]
+    captured = []
+
+    def capture(levels, *_args, **_kwargs):
+        captured.extend(levels)
+        return []
+
+    monkeypatch.setattr(structure, 'equal_pools', capture)
+    structure.liquidity_pools(rows, [], atr=1.0, now_ms=6 * HOUR_MS)
+    assert any(level.price == 10.0 and level.status == 'intact' for level in captured)
+
+
 def test_zone_merge_preserves_source_timeframes_through_public_view(monkeypatch):
     import pierce
     from zones import RawLevel, merge
@@ -1291,17 +1375,36 @@ def test_zone_merge_preserves_source_timeframes_through_public_view(monkeypatch)
     assert {part[0] for part in zone.parts} == {'swing_1h', 'ob_4h'}
 
 
+@pytest.mark.parametrize('scale', [0.10572160439964637, 3.7, 1_000.0])
+def test_volume_profile_is_invariant_to_positive_price_and_atr_scaling(scale):
+    from zones import volume_profile
+
+    candles = []
+    for i in range(80):
+        center = 100.0 + (i % 17) * 0.7 + (i % 3) * 0.1
+        candles.append([i * 60_000, center, center + 1.2, center - 0.8, center + 0.2, 100 + i])
+
+    base = volume_profile(candles, atr=2.0, tag='scale')
+    scaled = [[row[0], *(price * scale for price in row[1:5]), row[5]] for row in candles]
+    result = volume_profile(scaled, atr=2.0 * scale, tag='scale')
+
+    assert [(level.kind, level.side, level.label) for level in result] == [
+        (level.kind, level.side, level.label) for level in base
+    ]
+    assert [level.price for level in result] == pytest.approx([level.price * scale for level in base])
+
+
 def test_tier0_nan_metrics_remain_unknown_and_cannot_trigger_flags():
     import polars as pl
     from indicators import TIER0_COLUMNS
-    from scorer import PhaseScorer, _tier0_frame
+    from scorer import MarketEventScorer, _tier0_frame
 
     values = {name: [None] for name in TIER0_COLUMNS}
     for name in ('liq_long_5m', 'liq_short_5m', 'venues_active', 'top_venue_share',
                  'top_venue_net', 'cluster'):
         values[name] = [float('nan')]
     frame = pl.DataFrame(values, schema={name: pl.Float64 for name in TIER0_COLUMNS})
-    flagged = PhaseScorer().flag_tier_0_anomaly(frame)
+    flagged = MarketEventScorer().flag_tier_0_anomaly(frame)
     assert flagged['is_tier_0_anomaly'][0] is False
     assert flagged['t0_liq'][0] is False
     assert flagged['t0_venue'][0] is False
@@ -1464,6 +1567,48 @@ def _market_signal(direction=-1, group_key='OI BUILD SHORT'):
     )
 
 
+def test_empty_registry_restores_open_legacy_cards_but_retires_waiting_entries():
+    book = SignalBook()
+    state = {'cards': [
+        {'symbol': 'OLD/USDT:USDT', 'group_key': 'OLD SETUP', 'direction': 1, 'mode': 'old',
+         'created': 1.0, 'price_at_signal': 100.0, 'sig': {}, 'entered_at': 10.0,
+         'levels': {'entry': 100.0, 'sl': 95.0, 'tp1': 110.0, 'tp2': 115.0, 'tp3': 120.0},
+         'plan': {'tf': '15m'}, 'status': 'WATCH', 'last_price': 100.0},
+        {'symbol': 'WAIT/USDT:USDT', 'group_key': 'OLD SETUP', 'direction': -1, 'mode': 'old',
+         'created': 1.0, 'price_at_signal': 100.0, 'sig': {}, 'status': 'WATCH', 'last_price': 100.0},
+    ]}
+    book.load_state(state, now=20.0)
+    opened = book.signals[('OLD/USDT:USDT', 'OLD SETUP')]
+    waiting = book.signals[('WAIT/USDT:USDT', 'OLD SETUP')]
+    assert opened.entered_at == 10.0
+    assert waiting.entered_at is None
+
+    managed = []
+    book._manage_trade = lambda s, price, now, candles_of: managed.append(s.symbol)
+    assert book._advance(opened, 101.0, 20.0, None, None, None) is None
+    assert managed == ['OLD/USDT:USDT']
+    assert book._advance(waiting, 99.0, 20.0, None, None, None) is None
+    assert waiting.status == 'EXPIRED'
+    assert 'strategy no longer exists' in waiting.finish_reason
+
+
+def test_retired_vsa_confirmation_is_unknown_without_legacy_module_import():
+    from strategies.confirm import evaluate
+
+    result = evaluate('retired', 1, [], None, None, 0, 60_000, None, None)
+    assert result['vsa'] is None
+
+
+@pytest.mark.parametrize('rule_anomaly', [False, True, None])
+def test_anomaly_label_does_not_depend_on_removed_ml_flag(rule_anomaly):
+    from journal import classify
+
+    sig = {'price_change_5m': 0.0, 'whale_net_5m': 0.0, 'oi_change_5m': 0.0,
+           'liq_long_5m': 0.0, 'liq_short_5m': 0.0, 'liq_cascade': False,
+           'cluster': 0, 'venues_active': 0, 'rule_anomaly': rule_anomaly}
+    assert classify(sig) == ('anomaly', 'FLOW_PRICE_RESPONSE_LOW', 0)
+
+
 @pytest.mark.parametrize(
     'btc_1d,mkt_1d,expected',
     [
@@ -1538,10 +1683,6 @@ def test_virtual_tp_parts_are_bounded_and_deterministic():
     assert DemoExecutor.tp_parts(Exchange(), 'BTC', 9, trail=False, no_tp=True) == []
 
 
-def test_shrinkage_gate_is_explicit_and_conservative_for_small_samples():
-    assert 0.5 < shrinkage_upper(1, 1) < 1.0
-    assert shrinkage_upper(1, 1) >= shrinkage_upper(0, 1)
-    assert wilson_upper(1, 1) > 0.9
 
 
 def test_minute_backfill_counts_only_after_gap_is_verified(monkeypatch):
@@ -1579,9 +1720,6 @@ def test_briefing_quant_gate_rejects_non_positive_net_ev():
     assert accepted['p_base'] >= accepted['p_breakeven']
 
 
-def test_pump_monitor_is_explicitly_informational():
-    assert pumps.STATS['pump']['verdict'].startswith('НЕ подтверждено')
-    assert pumps.PUMP == 0.15 and pumps.WIN == 6
 
 
 def test_iceberg_is_unknown_without_fresh_l2_coverage():
@@ -1666,6 +1804,31 @@ def test_estimated_liquidations_reset_oi_baseline_after_gap(monkeypatch):
     assert sum(level.size for level in levels) <= 16.02 * candles[-1][4]
 
 
+def test_estimated_liquidations_use_latest_15m_oi_sample_per_hour(monkeypatch):
+    import zones
+
+    monkeypatch.setattr(zones, 'leverage_mix', lambda: [(10.0, 1.0)])
+    monkeypatch.setattr(zones, 'maintenance_of', lambda _symbol: (0.0, None))
+    candles = [_flat_candle(i * 3_600_000) for i in range(12)]
+    # The fetcher requests 15m OI periods. Keep all four period-end samples
+    # for a complete hour; the estimator must use the last value per hour.
+    oi = []
+    for hour in range(12):
+        for quarter in (15, 30, 45, 60):
+            # Exchange period-end stamps can be slightly before the nominal
+            # boundary. They still belong to the candle that is about to close.
+            ts = hour * 3_600_000 + quarter * 60_000 - 10_000
+            intrahour = {15: 30, 30: 40, 45: 20, 60: 10}[quarter]
+            oi.append((ts, 100 + hour * 10 + intrahour))
+
+    levels = zones.estimated_liquidations(candles, oi, atr=10.0, symbol='BTC/USDT:USDT')
+
+    assert levels
+    # The latest sample in each hour gives a 10-unit change. Intermediate
+    # intrahour swings must not be mistaken for hourly changes.
+    assert sum(level.size for level in levels) == pytest.approx(220 * candles[-1][4])
+
+
 def test_prior_period_levels_require_complete_hour_or_daily_coverage():
     from zones import DAY_MS, HOUR_MS, day_levels
 
@@ -1731,17 +1894,6 @@ def test_scenario_4h_features_are_utc_aligned_and_unknown_without_coverage():
     assert out['trend_4h'] is None and out['btc_trend_4h'] is None
 
 
-def test_scenario_model_falls_back_when_required_utc_feature_is_missing():
-    from scenarios import probability
-
-    class MustNotPredict:
-        def predict_proba(self, _x):
-            raise AssertionError('model must not receive missing feature')
-
-    result = probability({'p_geo': 0.4, 'trend_4h': None},
-                         {'features': ['trend_4h'], 'clf': MustNotPredict(), 'calibrator': None})
-    assert result['p_up'] == 0.4
-    assert 'недостаточно признаков' in result['source']
 
 
 def test_optional_raw_event_log_reports_queue_drops_and_writer_errors(tmp_path):
@@ -1841,14 +1993,35 @@ def test_buffered_structured_signal_is_dropped_on_history_gap():
     ]
 
 
-def test_closed_range_breakout_requires_latest_closed_contiguous_window():
-    step, start = 900_000, 1_800_000_000_000
-    bars = pl.DataFrame({'timestamp': [start + step*i for i in range(21)],
-                         'high': [11.] * 20 + [13.], 'low': [9.] * 21,
-                         'close': [10.] * 20 + [12.]})
-    now = start + 21*step
-    out = Scanner._closed_range_breakout(bars, now)
-    assert out['range_breakout'] == 'RANGE BREAK UP' and out['range_boundary'] == 11
-    assert Scanner._closed_range_breakout(bars, now - 1) is None
-    assert Scanner._closed_range_breakout(bars, now + step) is None
-    assert Scanner._closed_range_breakout(bars.filter(pl.col('timestamp') != start + step), now) is None
+def test_scanner_notify_renders_confirmation_values():
+    signal = SimpleNamespace(
+        direction=1,
+        symbol='BTC/USDT:USDT',
+        group_key='TEST EVENT',
+        created=1.0,
+        levels={'entry': 100.0, 'sl': 95.0, 'tp1': 110.0, 'rr_tp1': 2.0},
+        plan={},
+        confirms={'flow': True},
+    )
+
+    class Book:
+        events = [(signal, 'ENTRY')]
+
+        @staticmethod
+        def strategy(_signal):
+            return None
+
+    class Notifier:
+        sent = []
+
+        def send(self, event, title, text, *, card):
+            self.sent.append((event, title, text, card))
+
+    scanner = object.__new__(Scanner)
+    scanner.book = Book()
+    scanner.notifier = Notifier()
+
+    scanner._notify()
+
+    assert len(scanner.notifier.sent) == 1
+    assert 'поток ✓' in scanner.notifier.sent[0][2]

@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import math
 
 from config import CONFIG
-from zones import POOL_KINDS, STRUCTURE_KINDS, Zone, liq_only, stop_beyond
+from zones import POOL_KINDS, STRUCTURE_KINDS, Zone, layer_scores_for_records, liq_only, stop_beyond
 
 MEAN_KINDS = ('vwap', 'poc', 'va', 'hvn')
 
@@ -120,9 +120,12 @@ def _trim(zone: Zone, rank: int) -> Zone:
     own = [p for p in zone.parts if (_kind_rank(p[0]) is None or _kind_rank(p[0]) >= rank)]
     if not own or len(own) == len(zone.parts):
         return zone
+    own_keys = {(p[0], round(p[1], 12), round(p[2], 12), round(p[3], 12)) for p in own}
+    records = [r for r in zone.records if (r['type'], round(r['price'], 12), round(r['lo'], 12),
+                                           round(r['hi'], 12)) in own_keys]
     return Zone(sum(p[1] for p in own) / len(own), min(p[2] for p in own), max(p[3] for p in own),
                 [k for k in zone.kinds if any(p[0] == k for p in own)], zone.labels, zone.strength, zone.ts, own,
-                zone.origin or id(zone))
+                zone.origin or id(zone), layer_scores_for_records(records), records)
 
 
 def htf_zones(zones: List[Zone], tf: Optional[str]) -> List[Zone]:
@@ -330,9 +333,9 @@ def finish_levels(plan: Dict, entry: float, stop: float, targets: List[float], s
                     ps[k] = ps[k - 1]
             exp = sum(p * r - (1 - p) for p, r in zip(ps, rrs)) / 3
         # audit 2026-10-18 P1 #5: the estimate models three thirds at TP1 / TP2 / TP3 against a fixed stop - it is the
-        # expectancy of THAT exit only. A plan that exits otherwise (half + trail, the +1R partial, the averaging add,
-        # Turtle units, no targets) is journaled with it (exp_model / exp_note) but not vetoed by it
-        thirds = not (plan.get('trail_after_tp1') or plan.get('add_half') or plan.get('turtle_n') or plan.get('no_tp')
+        # expectancy of THAT exit only. A plan that exits otherwise (half + trail, the +1R partial, or no targets) is
+        # journaled with it (exp_model / exp_note) but not vetoed by it.
+        thirds = not (plan.get('trail_after_tp1') or plan.get('turtle_n') or plan.get('no_tp')
                       or CONFIG.executor.partial_share > 0)
         if exp is not None and exp <= 0 and not thirds:
             exp_note = f"shadow: expectancy {exp:+.2f}R of the thirds model, the plan exits otherwise"
@@ -359,8 +362,7 @@ def finish_levels(plan: Dict, entry: float, stop: float, targets: List[float], s
         # audit S05, Seiden: the profit zone up to the FIRST opposing zone must pay min_rr itself (the blend let a
         # TP1 of 0.26R through behind a far TP2)
         reason = f"R:R to TP1 {rrs[0] if rrs[0] is not None else 0:.2f} < {_min_rr(plan):g} (to the first opposing zone)"
-    # the averaging add (pump: one more unit at half the way to the stop) makes the position's risk 1.5 units
-    risk_units = 1.5 if plan.get('add_half') else 1.0
+    risk_units = 1.0
     if plan.get('connors_exit') or (plan.get('exit') or {}).get('connors_exit'):
         # Connors (eng-48): no fixed target - the trade ends on a daily close beyond the moving SMA5 (SignalBook);
         # TP1-3 are 100 / 200 / 300 R placeholders the lifecycle never reaches, as the Turtles'

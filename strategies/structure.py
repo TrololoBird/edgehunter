@@ -6,15 +6,13 @@ A coin's market structure for the strategies, rebuilt after every closed 15m can
 - resting-stop pools of the higher timeframes with the time each formed: intact 1h swings, equal highs / lows,
   previous day / week, the day's extremes, the last completed sessions - minus those price traded through since;
 - the coin's own 1h trend (close vs EMA and its slope) and its volatility state (last hour's ATR vs ATR14);
-- the events of the candle that just closed (a sweep of a pool, a breakout accepted), detected here so the loop
-  never scans 300 coins' candles.
 """
 import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from config import CONFIG
-from zones import HOUR_MS, RawLevel, Zone, build_raw, day_levels, equal_pools, equal_tolerance, merge, round_levels
+from zones import HOUR_MS, RawLevel, Zone, build_raw, day_levels, equal_pools, equal_tolerance, merge, round_levels, swings
 
 QUARTER_MS = 900_000
 Pool = Tuple[float, int, str, int]          # (price, side +1 high / -1 low, label, formed at ms)
@@ -29,9 +27,6 @@ class Context:
     pools: List[Pool]                        # higher-timeframe resting-stop pools (as of the last candle's close)
     trend: int                               # the coin's 1h trend: +1 up, -1 down, 0 none
     tail: List[List[float]] = field(default_factory=list)   # the last 24 closed 15m candles
-    events: List[Dict] = field(default_factory=list)       # setups of the candle that just closed
-    smt_pair: Optional[str] = None                          # the SMT correlate (corr >= smt_min_correlation), None = none
-    skips: List[Tuple[str, int, int]] = field(default_factory=list)   # eng-132: (strategy, history held, history needed)
 
     @property
     def vol_ratio(self) -> float:
@@ -97,25 +92,12 @@ def trend_w_of(ref: Optional[Tuple[float, float]], price: Optional[float]) -> Op
 
 
 def _swings_with_ts(candles: Sequence[Sequence[float]], width: int, bar_ms: int) -> List[Pool]:
-    """Intact fractal swings (no later CLOSE beyond) with the time the fractal completed."""
-    n = len(candles)
-    out: List[Pool] = []
-    if n < 2 * width + 1:
-        return out
-    max_after = [float('-inf')] * (n + 1)
-    min_after = [float('inf')] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        max_after[i] = max(max_after[i + 1], candles[i][4])
-        min_after[i] = min(min_after[i + 1], candles[i][4])
-    for i in range(width, n - width):
-        h, lo = candles[i][2], candles[i][3]
-        around = list(candles[i - width:i]) + list(candles[i + 1:i + 1 + width])
-        formed = int(candles[i + width][0]) + bar_ms
-        if all(c[2] < h for c in around) and max_after[i + 1] <= h:
-            out.append((h, +1, '1h high', formed))
-        if all(c[3] > lo for c in around) and min_after[i + 1] >= lo:
-            out.append((lo, -1, '1h low', formed))
-    return out
+    """Shared fractal swing candidates with their formation time; invalidation is projected by the caller."""
+    from core.card_rules import body_break_since
+    levels = swings(candles, width, 'swing_1h', '1h', include_broken=True)
+    return [(level.price, level.side, level.label, level.created_at)
+            for level in levels
+            if body_break_since(candles, level.created_at, level.price, level.side, 2) is None]
 
 
 def liquidity_pools(h1_before: Sequence[Sequence[float]], c15_hour: Sequence[Sequence[float]], atr: float,
@@ -128,7 +110,11 @@ def liquidity_pools(h1_before: Sequence[Sequence[float]], c15_hour: Sequence[Seq
     cfg = CONFIG.strategies
     recent_1h = [c for c in h1_before if c[0] >= now_ms - cfg.sweep_swing_hours * HOUR_MS]
     pools = _swings_with_ts(recent_1h, CONFIG.zones.swing_width_1h, HOUR_MS)
-    swing_levels = [RawLevel(p, 'swing_1h', lab, side) for p, side, lab, _ in pools]
+    from core.card_rules import body_break_since
+    swing_levels = [RawLevel(p, 'swing_1h', lab, side, ts=formed, created_at=formed,
+                              status='broken' if body_break_since(
+                                  recent_1h, formed, p, +1 if side > 0 else -1, 2) is not None else 'intact')
+                    for p, side, lab, formed in pools]
     formed_of = {(p, side): f for p, side, _, f in pools}
     for level in equal_pools(swing_levels, recent_1h, atr, symbol):
         group = [f for (p, side), f in formed_of.items() if side == level.side and abs(p - level.price) <= equal_tolerance(symbol, level.price, atr)]
@@ -157,7 +143,7 @@ def liquidity_pools(h1_before: Sequence[Sequence[float]], c15_hour: Sequence[Seq
     out = []
     for price, side, label, formed in pools:
         later = [c for c in history if c[0] >= formed]
-        from strategies.prizrak import body_break_since
+        from core.card_rules import body_break_since
         if body_break_since(later, formed, price, +1 if side > 0 else -1, 2) is not None:
             continue
         out.append((price, side, label, formed))
@@ -238,162 +224,18 @@ def bars_4h(h1: Sequence[Sequence[float]], cut: int) -> List[List[float]]:
 _BAR_DONE: Dict[Tuple[Optional[str], str], int] = {}
 
 
-def new_bar(symbol: Optional[str], name: str, bars: Sequence[Sequence[float]], period: int, cut: int,
-            max_late: int = 30 * 60_000) -> bool:
-    """audit D04 / D14: True once for the bar of `period` that closed at the latest boundary <= cut, whenever its
-    candle has arrived (the 4h / daily REST loops publish minutes after the boundary - gating on `cut % period == 0`
-    ran the detector on the old history at the boundary and never again). A bar already handled is not re-run;
-    a boundary older than the stored one (a restarted replay) resets it."""
-    boundary = cut // period * period
-    if not bars or int(bars[-1][0]) + period != boundary or cut - boundary > max_late:
-        return False                                 # not there yet / too late to act on (a start mid-window)
-    key = (symbol, name)
-    last = _BAR_DONE.get(key)
-    if last is not None and last > boundary:
-        last = None
-    if last == boundary:
-        return False
-    _BAR_DONE[key] = boundary
-    return True
-
-
-def maniac_events(symbol: Optional[str], m15: List[List[float]], h1: List[List[float]],
-                  corr: Optional[List[List[float]]], cut: int, h4: Sequence = (), d1: Sequence = (),
-                  skips: Optional[List] = None) -> List[Dict]:
-    """crypto_maniac's systems on the candle that just closed (15m), and on the hour when one closed (1h)."""
-    from strategies import maniac
-    h4 = merge_candles(h4, [], cut, 4 * HOUR_MS)
-    d1 = merge_candles(d1, [], cut, 24 * HOUR_MS)
-    log = logging.getLogger(__name__)
-    events: List[Dict] = []
-    short = skips.append if skips is not None else (lambda _: None)
-
-    def run(name, fn, *args):
-        try:
-            found = fn(*args)
-        except Exception as e:                   # one system's slip must not cost the others (logged, not hidden)
-            log.warning(f"{name} of {symbol} failed: {type(e).__name__} {e}", exc_info=True)
-            return
-        # numpy scalars -> Python numbers: the dashboard's orjson (default=str) turned them into strings
-        clean = lambda e: {k: (v.item() if hasattr(v, 'item') and not isinstance(v, (list, dict)) else v)
-                           for k, v in e.items()}
-        if isinstance(found, dict):
-            events.append(clean(found))
-        elif found:
-            events.extend(clean(e) for e in found)
-
-    # Seiden draws supply / demand on 4h or higher and enters on the lower one: zones of 4h candles at the 4h close,
-    # the limit touch on 1h (eng-37; eng-34 1h zones, the sample's 15m before). His curve: demand is bought in the
-    # lower half of the daily range (20 days), supply sold in the upper half
-    new_h4 = new_bar(symbol, 'h4', h4, 4 * HOUR_MS, cut)
-    if new_h4 and len(h4) < 40:
-        short(('supply_demand', len(h4), 40))
-    if new_h4 and len(h4) >= 40:
-        found = []
-        run_into = lambda: maniac.sd_zone_events(h4, 4 * HOUR_MS, '4h')     # noqa: E731
-        try:
-            found = run_into()
-        except Exception as e:
-            logging.getLogger(__name__).warning(f"supply/demand of {symbol} failed: {type(e).__name__} {e}", exc_info=True)
-        rows = list(d1)[-20:]
-        for e in found:
-            if len(rows) >= 10:
-                hi, lo = max(r[2] for r in rows), min(r[3] for r in rows)
-                mid = (e['zone_lo'] + e['zone_hi']) / 2
-                e['curve_pos'] = (mid - lo) / (hi - lo) if hi > lo else None
-            events.append({k: (v.item() if hasattr(v, 'item') and not isinstance(v, (list, dict)) else v)
-                           for k, v in e.items()})
-    # eng-84: Bollinger's W / M on 4h at the 4h close (was 15m: bottoms bought inside the 1h-4h downtrend - the owner's
-    # review of the live trades; crypto write-ups use 2h-5h with a daily trend filter, which the top-down bias gives)
-    if cut % (4 * HOUR_MS) == 0:
-        b4 = bars_4h(h1, cut)
-        if len(b4) < 60:
-            short(('bollinger', len(b4), 60))
-        if len(b4) >= 60:
-            run('Bollinger W / M', maniac.bollinger_wm_event, b4, 4 * HOUR_MS, '4h')
-            run('Bollinger Method III', maniac.bb_method3_event, b4, 4 * HOUR_MS, '4h')   # eng-106, shadow
-    if new_h4 and len(h4) < 146:
-        short(('bollinger', len(h4), 146))
-    if new_h4 and len(h4) >= 146:
-        run('Bollinger Method I', maniac.bb_method1_event, list(h4), 4 * HOUR_MS, '4h')   # eng-127
-    new_d1 = new_bar(symbol, 'd1', d1, 24 * HOUR_MS, cut, 90 * 60_000)
-    if new_d1 and len(d1) < 120:
-        short(('cup_handle', len(d1), 120))
-    if new_d1 and len(d1) >= 120:
-        # O'Neil's cup with handle on DAILY candles at the UTC day's close (eng-58: his weekly / daily bases of >= 7
-        # weeks; the 1h / 4h version of eng-40..57 was another pattern under his name)
-        from strategies.cup_handle import cup_handle
-        run('cup with handle 1d', cup_handle, list(d1), '1d', 24 * HOUR_MS, skips)
-    if cut % HOUR_MS == 0 and len(h1) < 30:
-        short(('trendline', len(h1), 30))
-    if cut % HOUR_MS == 0 and len(h1) >= 30:
-        # Edwards & Magee: a line's significance grows with its timeframe - lines of 1h candles (was 15m)
-        run('trendline E&M', maniac.trendline_em_event, h1, HOUR_MS, '1h')      # eng-107, shadow
-        run('trendline touch', maniac.trendline_touch_event, h1, HOUR_MS, '1h')  # eng-150, plan 4.10
-    return events
-
-
-def smt_divergence(corr: Optional[Sequence[Sequence[float]]], formed_ms: Optional[int], sweep_ts: int,
-                   direction: int) -> Optional[bool]:
-    """
-    ICT's SMT divergence at a sweep: the coin took its pool (a new low since the pool formed, for SWEEP LOW) while the
-    correlated market's candle of the sweep did NOT go below the correlate's own low of that window. None without a
-    correlate or a window.
-    """
-    if not corr or not formed_ms:
-        return None
-    window = [c for c in corr if formed_ms <= c[0] < sweep_ts]
-    at = [c for c in corr if c[0] == sweep_ts]
-    if len(window) < 4 or not at:
-        return None
-    if direction > 0:
-        return at[0][3] > min(c[3] for c in window)
-    return at[0][2] < max(c[2] for c in window)
-
-
 def build_context(candles_15m: Sequence[Sequence[float]], candles_1h: Sequence[Sequence[float]], atr: float,
                   zones: List[Zone], now_ms: float, symbol: Optional[str] = None,
-                  m15_long: Sequence[Sequence[float]] = (), h1_long: Sequence[Sequence[float]] = (),
-                  corr: Optional[Sequence[Sequence[float]]] = None, h4: Sequence = (),
-                  d1: Sequence = ()) -> Optional[Context]:
+                  d1: Sequence[Sequence[float]] = ()) -> Optional[Context]:
     if not candles_15m or not atr:
         return None
     cut = int(candles_15m[-1][0]) + QUARTER_MS
     if cut > now_ms:
         return None  # the supplied ATR and last candle are not yet observable
-    last_open = int(candles_15m[-1][0])
     closed_1h = [c for c in candles_1h if c[0] + HOUR_MS <= cut]
     ctx = Context(atr=atr, recent_atr=recent_atr(candles_15m), cut_ms=cut, zones=zones,
                   pools=pools_before(candles_15m, candles_1h, atr, cut, symbol, d1), trend=coin_trend(closed_1h),
                   tail=[list(c) for c in candles_15m[-24:]])
-    # Events of the candle that just closed (only while it is fresh: a rebuild after a restart or a backfill must not
-    # fire an old candle again)
-    if now_ms - cut <= CONFIG.strategies.close_event_max_age_sec * 1000:
-        from strategies.level import sweep_at_close
-        pools = pools_before(candles_15m, candles_1h, atr, last_open, symbol, d1)
-        sweep = sweep_at_close(candles_15m, pools, atr, ctx.trend, symbol)
-        if sweep:
-            # ICT's SMT divergence is a confirmation of the sweep (eng-35; was the separate 'smt' system): the
-            # correlate (BTC / ETH / SOL, corr >= 0.7) did NOT take its own extreme of the same window
-            corr15 = merge_candles(corr, [], cut, QUARTER_MS) if corr else None
-            sweep['smt_div'] = smt_divergence(corr15, sweep.get('pool_formed_ms'), int(candles_15m[-1][0]),
-                                              sweep['direction'])
-            ctx.events.append(sweep)
-        m15 = merge_candles(m15_long, candles_15m, cut, QUARTER_MS)
-        h1 = hours_from(candles_15m, list(h1_long) or list(candles_1h), cut)
-        if cut % (4 * HOUR_MS) == 0:
-            # eng-84: Wyckoff's spring / UTAD of a 4h trading range at the 4h close (was 1h)
-            from strategies.wyckoff_range import wyckoff_events
-            ctx.events.extend(wyckoff_events(bars_4h(h1, cut), 4 * HOUR_MS, '4h'))
-        corr15 = merge_candles(corr, [], cut, QUARTER_MS) if corr else None
-        ctx.events.extend(maniac_events(symbol, m15, h1, corr15, cut, list(h4 or []), list(d1 or []), ctx.skips))
-        # classic published methods (strategies/classic.py): Dalton's 80% rule, Crabel's ORB, Connors' RSI(2)
-        try:
-            from strategies.classic import classic_events
-            ctx.events.extend(classic_events(m15, h1, cut, symbol))
-        except Exception as e:
-            logging.getLogger(__name__).warning(f"classic events of {symbol} failed: {type(e).__name__} {e}",
-                                                exc_info=True)
     return ctx
 
 
@@ -415,56 +257,18 @@ def part_candles(part) -> Tuple[List[List[float]], Optional[float]]:
     return candles, atr
 
 
-def pick_correlate(symbol: str, m15, corr: Dict[str, list]) -> Optional[list]:
+def build_maps(jobs: List[tuple]) -> Dict[str, tuple]:
     """
-    SMT needs a CLOSELY correlated pair (ICT: ES / NQ): of BTC and ETH, the one whose 15m returns correlate more with
-    the coin's over the last 200 candles (BTC <-> ETH for the two themselves).
-    """
-    import numpy as np
-    if symbol.startswith('BTC/'):
-        pick_correlate.last_name = 'ETH'
-        return corr.get('ETH')
-    if symbol.startswith('ETH/'):
-        pick_correlate.last_name = 'BTC'
-        return corr.get('BTC')
-    # only a pair correlated >= smt_min_correlation (crypto SMT guides: > 0.7), else no SMT for the coin
-    best, best_r = None, CONFIG.strategies.smt_min_correlation
-    own = {int(c[0]): c[4] for c in list(m15)[-201:]}
-    for name in ('BTC', 'ETH', 'SOL'):
-        other = corr.get(name)
-        if not other or symbol.startswith(name + '/'):     # never the coin itself (SOL vs SOL: r = 1)
-            continue
-        ref = {int(c[0]): c[4] for c in other[-201:]}
-        ts = sorted(set(own) & set(ref))
-        if len(ts) < 50:
-            continue
-        a = np.diff(np.log([own[t] for t in ts]))
-        b = np.diff(np.log([ref[t] for t in ts]))
-        if a.std() > 0 and b.std() > 0:
-            r = float(np.corrcoef(a, b)[0, 1])
-            if r > best_r:
-                best, best_r = other, r
-                pick_correlate.last_name = name
-    return best
-
-
-def build_maps(jobs: List[tuple], corr: Optional[Dict[str, object]] = None) -> Dict[str, tuple]:
-    """
-    Worker PROCESS: level maps and contexts of many coins. A job is (symbol, the closed 15m frame (PART_COLUMNS),
-    1h candles (8 days, every coin), card 1h candles (with OI), 1h OI, liquidation events, now ms, 4-day 5m candles,
-    with_context, the long 15m / 1h histories (numpy, crypto_maniac's systems)) -> {symbol: (raw levels, Context or
-    None)}. The frame is turned into candles here: ~300 conversions after every close held the event loop ~2s.
-    `corr`: the SMT correlates' long 15m histories {'BTC': ..., 'ETH': ...} (BTC for every coin, ETH for BTC).
+    Worker PROCESS: candle-derived level maps and generic market context for many coins. A job contains closed
+    candles, higher-timeframe history and observed flow inputs; it returns {symbol: (raw levels, Context or None)}.
     """
     out: Dict[str, tuple] = {}
-    corr = {k: (v.tolist() if hasattr(v, 'tolist') else list(v)) for k, v in (corr or {}).items()}
     for job in jobs:
         symbol, part, h1, card_1h, oi_1h, liq_events, now_ms, candles_4d, with_context = job[:9]
-        m15_long, h1_long = (job[9], job[10]) if len(job) > 10 else ((), ())
-        d1 = job[11] if len(job) > 11 else []
-        h4 = job[12] if len(job) > 12 else []
-        w1 = job[13] if len(job) > 13 else []
-        day_pocs = job[14] if len(job) > 14 else []
+        d1 = job[9] if len(job) > 9 else []
+        h4 = job[10] if len(job) > 10 else []
+        w1 = job[11] if len(job) > 11 else []
+        day_pocs = job[12] if len(job) > 12 else []
         try:
             candles, atr = part_candles(part)
             if not candles or not atr:
@@ -475,15 +279,7 @@ def build_maps(jobs: List[tuple], corr: Optional[Dict[str, object]] = None) -> D
             raw = build_raw(candles, candles_1h, oi_1h, liq_events, atr, now_ms, candles_4d=profile, candles_1d=d1,
                             candles_4h=h4, candles_1w=w1, day_pocs=day_pocs, symbol=symbol)
             if with_context:
-                m15 = m15_long.tolist() if hasattr(m15_long, 'tolist') else list(m15_long)
-                # after m15 exists (eng-16 read it one line early: every coin's context failed, no worker events)
-                pick_correlate.last_name = None
-                correlate = pick_correlate(symbol, m15 or candles, corr)
-                h1l = h1_long.tolist() if hasattr(h1_long, 'tolist') else list(h1_long)
-                context = build_context(candles, candles_1h, atr, merge(raw, atr, symbol=symbol), now_ms, symbol=symbol,
-                                        m15_long=m15, h1_long=h1l, corr=correlate, h4=h4, d1=d1)
-                if context is not None:
-                    context.smt_pair = pick_correlate.last_name if correlate is not None else None
+                context = build_context(candles, candles_1h, atr, merge(raw, atr, symbol=symbol), now_ms, d1=d1)
             else:
                 context = None
         except Exception as e:

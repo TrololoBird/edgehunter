@@ -1,115 +1,12 @@
-"""
-Two-sided level scenarios of one coin (the "scenario card"): the reaction zone the price is in, the next resistances
-above and supports below on the 1h map, a LONG scenario (close above the reaction zone and a retest -> the
-resistances above) and a SHORT scenario (a rejection at the first resistance -> the supports below), each with entry,
-stop, three targets and R:R. Nothing is entered: the card says what would have to happen first.
-
-The probability shown is P(the first resistance is reached before the first support), from a model trained on the
-Binance archive with THE SAME level and feature code (`train_scenarios.py`, walk-forward, calibrated); without a
-model file, or when the model did not beat the geometric baseline out of sample, the card shows the geometric
-baseline of a driftless random walk, d_down / (d_up + d_down), labelled as such. Never a promise: a calibrated
-frequency of similar past situations.
-
-Levels (1h candles only, so live and training see the same inputs): intact 1h and 4h swings, equal highs / lows,
-previous day / week and session highs / lows, the 8-day volume profile of the 1h candles, round numbers; merged at
-`merge_atr` x ATR(1h); zones weaker than `min_strength` are skipped for the scenario ladder.
-"""
-import errors
+"""Two-sided level scenarios and a geometric baseline; these are descriptive, not calibrated probabilities."""
 import math
-import os
-import json
-from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence
 
 from config import CONFIG
 from levels import atr_of, resample_htf
-from zones import RawLevel, Zone, day_levels, equal_pools, merge, round_levels, swings, volume_profile
-from security import safe_pickle_load
-from core.model_provenance import manifest_path, validate_manifest
-
-MODEL_PATH = os.path.join('models', 'scenario_prob.pkl')
+from zones import RawLevel, Zone, merge
 HOUR_MS = 3_600_000
-FEATURES = ('d_up', 'd_down', 's_up', 's_down', 'p_geo', 'trend_1h', 'trend_4h', 'ret_24h', 'ret_7d', 'range_pos',
-            'vol_ratio', 'btc_ret_24h', 'btc_ret_7d', 'btc_trend_4h', 'n_up', 'n_down')
-_model_cache: Dict = {}
-SCENARIO_MODEL_STATUS = {'status': 'not_loaded', 'reason': None}
-if os.path.isfile(MODEL_PATH):
-    try:
-        with open(manifest_path(MODEL_PATH), encoding='utf-8') as _manifest_file:
-            if json.load(_manifest_file).get('quarantine'):
-                SCENARIO_MODEL_STATUS.update(status='rejected', reason='legacy_quarantine')
-    except FileNotFoundError:
-        SCENARIO_MODEL_STATUS.update(status='rejected', reason='manifest_missing')
-# Measured on the archive (research/level_triggers.md: 478 coins, 2024-01..2026-08, 772k trades, the newer half):
-# TP1 hit rate, the geometric (random-walk) rate of the same entry / stop / target, net R to TP1
-TRIGGER_STATS = {
-    'long': {'label': 'пробой и ретест', 'hit': 0.647, 'geo': 0.668, 'r': -0.111},
-    'short': {'label': 'отказ у сопротивления', 'hit': 0.726, 'geo': 0.721, 'r': -0.051},
-    'long_bounce': {'label': 'отскок от поддержки', 'hit': 0.690, 'geo': 0.710, 'r': -0.093},
-    'short_breakdown': {'label': 'пробой поддержки и ретест', 'hit': 0.675, 'geo': 0.666, 'r': -0.056},
-}
-
-
 # ---------------------------------------------------------------------------------------------------- levels
-
-def levels_1h(candles_1h: Sequence[Sequence[float]], atr: float, now_ms: float) -> List[RawLevel]:
-    cfg = CONFIG.zones
-    s1h = swings(candles_1h, cfg.swing_width_1h, 'swing_1h', '1h')
-    c4h = resample_htf(candles_1h, 4)
-    s4h = [RawLevel(s.price, 'swing_1h', s.label.replace('1h', '4h'), s.side, ts=s.ts)
-           for s in swings(c4h, 2, 'swing_1h', '4h')]
-    levels = s1h + s4h + equal_pools(s1h, candles_1h, atr) + day_levels(candles_1h, now_ms)
-    levels += volume_profile(candles_1h, atr, '8d')
-    last = candles_1h[-1][4]
-    levels += [RawLevel(p, 'round', f"round {p:g}", +1 if p > last else -1)
-               for p in round_levels(last, cfg.round_span_atr * atr)]
-    return levels
-
-
-def daily_from_1h(candles_1h: Sequence[Sequence[float]]) -> List[List[float]]:
-    """UTC daily candles [ts, o, h, l, c, quote_vol] from complete days of 1h candles."""
-    days: Dict[int, List] = {}
-    for c in candles_1h:
-        days.setdefault(int(c[0]) // 86_400_000, []).append(c)
-    out = []
-    for d in sorted(days):
-        cs = days[d]
-        if len(cs) == 24:
-            out.append([d * 86_400_000, cs[0][1], max(x[2] for x in cs), min(x[3] for x in cs), cs[-1][4],
-                        sum(x[5] for x in cs)])
-    return out
-
-
-def levels_htf(candles_1d: Sequence[Sequence[float]], candles_1h_30d: Sequence[Sequence[float]],
-               atr_1d: float) -> List[RawLevel]:
-    """
-    The higher-timeframe range: intact daily swings (90 days), the previous week's / month's high and low, the 30-day
-    range high / low and the 30-day volume profile (POC / VAH / VAL / HVN of the 1h candles: the range's value area).
-    """
-    out: List[RawLevel] = [RawLevel(s.price, 'swing_1d', s.label, s.side, ts=s.ts)
-                           for s in swings(candles_1d[-90:], 3, 'swing_1d', '1d')]
-    if len(candles_1d) >= 30:
-        last30 = candles_1d[-30:]
-        out.append(RawLevel(max(c[2] for c in last30), 'htf', '30d high', +1))
-        out.append(RawLevel(min(c[3] for c in last30), 'htf', '30d low', -1))
-    if candles_1d:
-        last_day = int(candles_1d[-1][0])
-        week0 = (last_day // 86_400_000 + 3) // 7 * 7 - 3            # the Monday of the last day's week (days)
-        prev_week = [c for c in candles_1d if week0 - 7 <= c[0] // 86_400_000 < week0]
-        if prev_week:
-            out.append(RawLevel(max(c[2] for c in prev_week), 'htf', 'prev week high', +1))
-            out.append(RawLevel(min(c[3] for c in prev_week), 'htf', 'prev week low', -1))
-        dt = datetime.fromtimestamp(last_day / 1000, timezone.utc)
-        month0 = datetime(dt.year, dt.month, 1, tzinfo=timezone.utc).timestamp() * 1000
-        pm = datetime(dt.year - (dt.month == 1), (dt.month - 2) % 12 + 1, 1, tzinfo=timezone.utc).timestamp() * 1000
-        prev_month = [c for c in candles_1d if pm <= c[0] < month0]
-        if prev_month:
-            out.append(RawLevel(max(c[2] for c in prev_month), 'htf', 'prev month high', +1))
-            out.append(RawLevel(min(c[3] for c in prev_month), 'htf', 'prev month low', -1))
-    if candles_1h_30d and atr_1d:
-        out += volume_profile(candles_1h_30d, atr_1d / 4, '30d')
-    return out
-
 
 def htf_context(candles_1d: Sequence[Sequence[float]], price: float) -> Dict[str, float]:
     """Weekly trend (EMA20 of weekly closes vs 4 weeks before) and the price's place in the 30-day range."""
@@ -172,7 +69,13 @@ def ladder(zones: List[Zone], price: float, atr: float) -> Optional[Dict]:
     elif abs(near.price - price) <= 0.5 * atr:
         react = band(near)
     else:
-        react = {'lo': price - pad, 'hi': price + pad, 'price': price, 'strength': 0.0, 'label': 'нет уровня у цены'}
+        nearest_above = min((z for z in zones if z.lo > price), key=lambda z: z.lo, default=None)
+        nearest_below = max((z for z in zones if z.hi < price), key=lambda z: z.hi, default=None)
+        return {'price_state': 'in_air', 'reaction': None, 'above': [], 'below': [],
+                'nearest_above': band(nearest_above) if nearest_above else None,
+                'nearest_below': band(nearest_below) if nearest_below else None,
+                'distance_above_atr': (nearest_above.lo - price) / atr if nearest_above else None,
+                'distance_below_atr': (price - nearest_below.hi) / atr if nearest_below else None}
     strong = [z for z in zones if z.strength >= cfg.min_strength]
 
     def pick(cands: List[Zone], edge: float, direction: int, n: int) -> List[Dict]:
@@ -191,7 +94,7 @@ def ladder(zones: List[Zone], price: float, atr: float) -> Optional[Dict]:
     below = pick([z for z in strong if z.hi < react['lo']], react['lo'], -1, 2)
     if not above or not below:
         return None
-    return {'reaction': react, 'above': above, 'below': below}
+    return {'price_state': 'in_level', 'reaction': react, 'above': above, 'below': below}
 
 
 def features(lad: Dict, price: float, atr: float, closes_1h: Sequence[float],
@@ -226,79 +129,24 @@ def features(lad: Dict, price: float, atr: float, closes_1h: Sequence[float],
 
 # ---------------------------------------------------------------------------------------------------- model
 
-def load_model(path: str = MODEL_PATH) -> Optional[Dict]:
-    """Load a provenance-compatible model; cache against both artifact and manifest metadata."""
-    try:
-        model_stat = os.stat(path)
-    except OSError:
-        SCENARIO_MODEL_STATUS.update(status='missing', reason='artifact_missing')
-        return None
-    sidecar = manifest_path(path)
-    try:
-        manifest_stat = os.stat(sidecar)
-        manifest_signature = (manifest_stat.st_mtime_ns, manifest_stat.st_size, manifest_stat.st_ino)
-    except OSError:
-        manifest_signature = None
-    signature = (model_stat.st_mtime_ns, model_stat.st_size, model_stat.st_ino, manifest_signature)
-    if _model_cache.get('signature') != signature:
-        try:
-            if not os.path.isfile(sidecar):
-                SCENARIO_MODEL_STATUS.update(status='rejected', reason='manifest_missing')
-                _model_cache.update(signature=signature, model=None)
-                return None
-            with open(sidecar, encoding='utf-8') as manifest_file:
-                if json.load(manifest_file).get('quarantine'):
-                    SCENARIO_MODEL_STATUS.update(status='rejected', reason='legacy_quarantine')
-                    _model_cache.update(signature=signature, model=None)
-                    return None
-            model = safe_pickle_load(path, os.path.dirname(path))
-            valid, reason = validate_manifest(path, model, require=True)
-            if not valid:
-                SCENARIO_MODEL_STATUS.update(status='rejected', reason=reason)
-                _model_cache.update(signature=signature, model=None)
-                return None
-            _model_cache.update(signature=signature, model=model)
-            SCENARIO_MODEL_STATUS.update(status='accepted', reason='manifest_valid')
-        except Exception as e:
-            errors.report('scenarios.model', e, f"{path} unreadable: scenario cards without the model")
-            SCENARIO_MODEL_STATUS.update(status='rejected', reason=type(e).__name__)
-            _model_cache.update(signature=signature, model=None)
-    m = _model_cache.get('model')
-    return m if m and m.get('passed') else None
 
 
-def probability(feats: Dict[str, Optional[float]], model: Optional[Dict]) -> Dict:
-    if model is None:
-        return {'p_up': feats['p_geo'], 'source': 'геометрия (без модели)'}
-    values = []
-    for key in model['features']:
-        value = feats.get(key)
-        try:
-            value = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return {'p_up': feats['p_geo'], 'source': 'геометрия (без модели: недостаточно признаков)'}
-        if not math.isfinite(value):
-            return {'p_up': feats['p_geo'], 'source': 'геометрия (без модели: недостаточно признаков)'}
-        values.append(value)
-    x = [values]
-    p = float(model['clf'].predict_proba(x)[0, 1])
-    if model.get('calibrator') is not None:
-        p = float(model['calibrator'].predict([p])[0])
-    return {'p_up': min(0.97, max(0.03, p)), 'source': f"модель ({model['trained_on']})"}
 
 
 # ---------------------------------------------------------------------------------------------------- scenario
 
 def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms: float,
           btc_closes_1h: Optional[Sequence[float]] = None, extra_levels: Sequence[RawLevel] = (),
-          model=None, macro_feats: Optional[Dict[str, float]] = None,
+          macro_feats: Optional[Dict[str, float]] = None,
           candles_1d: Optional[Sequence[Sequence[float]]] = None,
           candles_1h_30d: Optional[Sequence[Sequence[float]]] = None,
           symbol: Optional[str] = None, volume_24h: Optional[float] = None,
-          btc_candles_1h: Optional[Sequence[Sequence[float]]] = None) -> Optional[Dict]:
+          btc_candles_1h: Optional[Sequence[Sequence[float]]] = None,
+          raw_levels: Optional[Sequence[RawLevel]] = None,
+          level_atr: Optional[float] = None) -> Optional[Dict]:
     """
-    The scenario card of one coin from its 1h candles (>= 50) and the live price. model: None = the saved model when it
-    passed, False = the geometric baseline (training), a dict = that model.
+    The scenario card of one coin from its 1h candles (>= 50) and the live price.
+    ``p_up_first`` is a driftless geometric baseline, not a calibrated probability.
     """
     if not candles_1h or len(candles_1h) < 50:
         return None
@@ -306,21 +154,28 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
     atr = atr_of(candles_1h, 14)
     if not atr or not price:
         return None
-    raw = levels_1h(candles_1h, atr, now_ms) + list(extra_levels)
+    # The scanner supplies the canonical level catalog. Keep only price
+    # structure and candle-volume references for this projection.
+    raw = [l for l in (raw_levels or ()) if l.layer in ('structure', 'volume')]
+    raw += [l for l in extra_levels if l.layer in ('structure', 'volume')]
     htf = {}
     if candles_1d and len(candles_1d) >= 20:
-        atr_1d = atr_of(candles_1d, 14)
-        raw += levels_htf(candles_1d, candles_1h_30d or [], atr_1d or 0.0)
         htf = htf_context(candles_1d, price)
-    zones = merge(raw, atr)
+    zones = merge(raw, level_atr or atr, symbol=symbol)
     lad = ladder(zones, price, atr)
     if lad is None:
         return None
+    if lad['price_state'] == 'in_air':
+        return {'price': price, 'atr_1h': atr, 'status': 'in_air', 'price_state': 'in_air',
+                'reaction': None, 'above': [], 'below': [],
+                'nearest_above': lad['nearest_above'], 'nearest_below': lad['nearest_below'],
+                'distance_above_atr': lad['distance_above_atr'],
+                'distance_below_atr': lad['distance_below_atr'], 'htf': htf}
     closes = [c[4] for c in candles_1h]
     feats = features(lad, price, atr, closes, btc_closes_1h, candles_1h, btc_candles_1h)
     feats.update(macro_feats or {})
     feats.update(htf)
-    prob = probability(feats, None if model is False else model if model is not None else load_model())
+    prob = {'p_up': feats['p_geo'], 'source': 'геометрическая базовая оценка (без модели)'}
     react, above, below = lad['reaction'], lad['above'], lad['below']
     buf = 0.25 * atr
     # audit (2nd part): the coin's own slippage (liquidity model + measured book), as the entries' geometry.cost_of -
@@ -340,7 +195,7 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
     short_targets = [react['hi'], below[0]['hi']] + ([below[1]['hi']] if len(below) > 1 else [])
     status = 'inside' if react['lo'] <= price <= react['hi'] else 'above' if price > react['hi'] else 'below'
     return {
-        'price': price, 'atr_1h': atr, 'status': status,
+        'price': price, 'atr_1h': atr, 'status': status, 'price_state': 'in_level',
         'reaction': react, 'above': above, 'below': below,
         'long': {'trigger': f"закрытие 1h выше {react['hi']:.6g} и ретест", 'entry': long_entry, 'stop': long_stop,
                  'targets': long_targets, 'rr': [rr(long_entry, long_stop, t) for t in long_targets]},
@@ -348,7 +203,6 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
                   'entry': short_entry, 'stop': short_stop, 'targets': short_targets,
                   'rr': [rr(short_entry, short_stop, t) for t in short_targets]},
         'p_up_first': round(prob['p_up'], 3), 'p_source': prob['source'], 'features': feats, 'htf': htf,
-        'trigger_stats': TRIGGER_STATS,
     }
 
 

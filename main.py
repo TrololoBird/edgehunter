@@ -2,11 +2,11 @@
 """EdgeHunter v2 runtime boundary.
 
 The working process may collect and display timestamped market observations,
-but it has no admitted strategy until ``core.source_manifest`` contains a
-reviewed primary-source contract.  Legacy strategy names, historical rows,
-models and replay results are forensic artifacts and are not loaded into the
-v2 signal or execution path.  The executor is disabled by default and this
-entry point never treats a reference or replay price as an exchange fill.
+but it has no admitted strategy. Legacy playbook generation, replay, and ML
+inference have been removed from the runtime. The journal records new
+observations from an empty state on a fresh installation. The executor is
+disabled by default and this entry point never treats a reference price as an
+exchange fill.
 """
 
 import os

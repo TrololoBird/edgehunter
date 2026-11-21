@@ -551,8 +551,6 @@ FEATURES: List[Tuple[str, Callable[[sqlite3.Row], Optional[str]]]] = [
         ('same-side replenishment-like flow' if _col(r, 'direction') * (_col(r, 'iceberg_net_5m') or 0) > 0 else 'opposite-side replenishment-like flow')),
     ('confirmations positive', lambda r: None if _col(r, 'conf_n') is None else f"{_col(r, 'conf_n')} of 4"),
     ('market regime', lambda r: _col(r, 'regime')),
-    ('P(edge) model', lambda r: None if _col(r, 'p_edge') is None else ('p >= 0.5' if _col(r, 'p_edge') >= 0.5 else 'p < 0.5')),
-    ('P(trade) model (eng-174)', lambda r: None if _col(r, 'p_trade') is None else ('p >= 0.5' if _col(r, 'p_trade') >= 0.5 else 'p < 0.5')),
     ('crowd (Binance L/S accounts)', lambda r: None if _col(r, 'ls_global') is None else
         ('crowd long >= 2' if _col(r, 'ls_global') >= 2 else 'crowd short <= 1' if _col(r, 'ls_global') <= 1 else 'mixed')),
     ('HL large accounts', lambda r: None if not _col(r, 'hl_net_usd') or not _col(r, 'direction') else
@@ -1101,53 +1099,19 @@ def card_r_net(row) -> Optional[float]:
 
 
 def effective_trials(rows: List) -> Tuple[int, int]:
-    """
-    eng-59 (plan 3.2): the effective number of independent trials behind the DSR - Lopez de Prado's ONC idea: the
-    trials are the (logic version x strategy) cells; their mean-R series per 4h block are correlated (one strategy across
-    versions is nearly the same bet), so they are clustered on the correlation distance sqrt((1 - rho) / 2) by k-means
-    for k = 2 .. n - 1 and the k with the best silhouette t-stat (mean / std of the samples' silhouettes) is the
-    effective N. Cells with < 10 blocks of results stay single trials. Returns (effective N, raw N).
-    """
-    series: Dict[tuple, Dict[int, List[float]]] = {}
+    """Return a conservative raw count of distinct version/setup trials."""
+    cells = set()
     for r in rows:
         if _col(r, 'kind') not in ('entry', 'card') or not _col(r, 'strategy') or _is_benchmark_variant(r):
             continue
         v = card_r_net(r) if _col(r, 'kind') == 'card' else net_r(r, 'r_tp1') if _col(r, 'r_tp1') is not None else None
         if v is None or (_col(r, 'kind') == 'entry' and _col(r, 'vetoed')):
             continue
-        series.setdefault((_col(r, 'logic_version'), _col(r, 'strategy')), {}).setdefault(
-            int(_col(r, 'ts_ms') // 14_400_000), []).append(v)
-    raw = len(series) or 1
-    keys = [k for k, d in series.items() if len(d) >= 10]
-    lone = raw - len(keys)
-    if len(keys) < 3:
-        return raw, raw
-    days = sorted({d for k in keys for d in series[k]})
-    import numpy as np
-    m = np.full((len(keys), len(days)), np.nan)
-    pos = {d: i for i, d in enumerate(days)}
-    for i, k in enumerate(keys):
-        for d, vs in series[k].items():
-            m[i, pos[d]] = statistics.fmean(vs)
-    corr = np.eye(len(keys))
-    for i in range(len(keys)):
-        for j in range(i + 1, len(keys)):
-            ok = ~np.isnan(m[i]) & ~np.isnan(m[j])
-            c = np.corrcoef(m[i, ok], m[j, ok])[0, 1] if ok.sum() >= 5 and m[i, ok].std() > 0 and m[j, ok].std() > 0 else 0.0
-            corr[i, j] = corr[j, i] = 0.0 if np.isnan(c) else c
-    dist = np.sqrt(np.clip((1 - corr) / 2, 0, 1))
-    from sklearn.cluster import KMeans
-    from sklearn.metrics import silhouette_samples
-    best, best_k = -np.inf, len(keys)
-    for k in range(2, len(keys)):
-        labels = KMeans(n_clusters=k, n_init=10, random_state=0).fit_predict(dist)
-        if len(set(labels)) < 2:
-            continue
-        sil = silhouette_samples(dist, labels)
-        t = sil.mean() / sil.std() if sil.std() > 0 else -np.inf
-        if t > best:
-            best, best_k = t, k
-    return best_k + lone, raw
+        cells.add((_col(r, 'logic_version'), _col(r, 'strategy')))
+    raw = len(cells) or 1
+    # Correlation-based KMeans/silhouette model selection is removed with ML;
+    # raw trial count is a conservative upper bound for multiple testing.
+    return raw, raw
 
 
 def verdict_table(console: Console, rows: List, all_rows: Optional[List] = None):
@@ -1255,9 +1219,7 @@ def demo_gap_table(console: Console, db: str = 'demo_trades.db'):
 
 def demo_table(console: Console, db: str = 'demo_trades.db', journal_db: str = CONFIG.journal.db_path):
     """
-    The BingX demo fills next to the same card's own result (eng-59, research/demo_gap.md: the journal's replay
-    trades thirds to fixed targets over 8h while the card and the demo exit by the method - time stop, session, band,
-    SMA5 - so `journal_r` was the wrong partner: half of the -0.32R gap was that). The card is the first finished card
+    The BingX demo fills next to the same card's own result. The card is the first finished card
     of the coin and direction after the demo's entry (`card_r`, netted by card_r_net).
     """
     if not os.path.exists(db):

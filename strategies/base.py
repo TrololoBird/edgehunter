@@ -1,5 +1,5 @@
 """
-The strategy interface. A strategy turns a setup (a detected event or a scored phase) into a PLAN, a dict:
+The gated strategy interface and persisted-card data contracts:
 
     strategy, direction, anchor {type 'leg' | 'level' | 'range', tf, text, ...}
     tf, trigger_minutes          structure timeframe and the entry trigger's (3-6x finer)
@@ -17,8 +17,8 @@ The strategy interface. A strategy turns a setup (a detected event or a scored p
     key                          the anchor's identity: a finished card blocks a new one on the same anchor
     impulse                      the leg (leg anchors) for the retracement read of the zone
 
-Lifecycle and journal transport are shared; trade decisions belong to each
-playbook contract and are dispatched by the owning Strategy instance.
+The runtime registry is empty during cleanup. These types remain the admission
+contract for future strategies; persisted-card lifecycle stays in SignalBook.
 """
 from dataclasses import dataclass, field, replace
 import math
@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypedDict
 import polars as pl
 
 from config import CONFIG
-from levels import TRIGGER_MINUTES, TTL_FACTOR  # noqa: F401  (TRIGGER_MINUTES re-exported for the strategies)
+from levels import TTL_FACTOR
 
 
 class CardLevels(TypedDict, total=False):
@@ -216,7 +216,7 @@ class PlanInput:
         if self.df is not None and 'atr' in self.df.columns and self.df.height:
             return self.df['atr'][-1]
         if self.df is None and (self.sig or {}).get('atr_15m'):
-            return self.sig['atr_15m']          # eng-158: a small cap (smallcap.py) has no 15m frame
+            return self.sig['atr_15m']          # persisted legacy cards may not have a 15m frame
         return None
 
     @property
@@ -299,43 +299,6 @@ class Strategy:
     @property
     def enabled(self) -> bool:
         return self.name in CONFIG.strategies.enabled
-
-
-def base_plan(x: PlanInput, strategy: str, anchor: Dict, tf: str, **fields) -> Dict:
-    """The fields every plan has; strategies add / override the rest."""
-    plan = {
-        'symbol': x.symbol, 'volume_24h': x.sig.get('volume_24h'), 'strategy': strategy, 'setup': x.setup, 'direction': x.direction, 'anchor': anchor, 'tf': tf,
-        'trigger_minutes': TRIGGER_MINUTES.get(tf, 5), 'atr': x.atr, 'recent_atr': x.recent_atr, 'leg_atr': x.atr,
-        'tf_atr': (x.tf_atr or {}).get(tf),
-        'entry': 'pullback', 'invalid': None, 'fix_invalid': False, 'reset': None, 'missable': True,
-        'stop_ref': None, 'stop_mid': None, 'retarget': False, 'intent': 'extension', 'fillers': (),
-        'fill_label': 'fib', 'impulse': None, 'reached': x.reached,
-        # the ported systems (strategies/maniac.py): their own entry trigger ('shift' = our 5m structure shift,
-        # 'pinbar', 'ifvg'), their own exit rules, an entry only at the signal's close
-        # (confirm_only: a vetoed confirmation ends the card), entries only in a session (tz, 'HH:MM', 'HH:MM'),
-        # the pierce time the inversion FVG is searched from, and INVALID on a CLOSE of this many minutes beyond
-        # the invalid price (a wick through is allowed)
-        'trigger': 'shift', 'exit': None, 'confirm_only': False, 'session': None, 'trigger_from_ms': None,
-        'invalid_close_min': None,
-        # Confirmation contracts are immutable facts from the closed signal candle; a later scanner quote is only a
-        # freshness/slippage check and must never redraw the original geometry.
-        'confirmation_entry_price': None, 'confirmation_ts': None,
-        'allow_no_targets': False, 'exit_manager': None,
-        'contract_id': Strategy.contract_id(x.setup),
-    }
-    from strategies.ict import dealing_range, protected_swing
-    if x.df is not None and not x.df.is_empty():
-        plan['protected'] = protected_swing(x.df['high'].to_list(), x.df['low'].to_list(), x.df['close'].to_list(),
-                                            x.direction)
-    else:
-        plan['protected'] = None
-    plan['dealing_range'] = dealing_range(x.h1 or [])
-    plan.update(fields)
-    from strategies import strategy_of
-    strategy = strategy_of(x.setup)
-    if strategy is not None and getattr(strategy, 'min_rr', None) is not None:
-        plan.setdefault('min_rr', strategy.min_rr)
-    return plan
 
 
 Detector = Callable[..., Optional[Dict]]

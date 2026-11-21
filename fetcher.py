@@ -32,6 +32,19 @@ from venues import BinanceStream, VENUE_MARKETS, VENUE_STREAMS, venue_market_row
 logger = logging.getLogger(__name__)
 
 MARKETS = ('spot', 'futures')
+MINUTE_MS = 60_000
+
+
+def oi_change(samples, now_ms: int, minutes: int) -> Optional[float]:
+    """Return a fresh OI change over the requested window, or None across a data gap."""
+    if not samples:
+        return None
+    target = now_ms - minutes * MINUTE_MS
+    old = [(ts, value) for ts, value in samples if ts <= target]
+    if (not old or not old[-1][1] or target - old[-1][0] > 3 * MINUTE_MS
+            or now_ms - samples[-1][0] > 3 * MINUTE_MS):
+        return None
+    return samples[-1][1] / old[-1][1] - 1
 
 
 def normalize_binance_liquidation(order: dict) -> Optional[Tuple[int, float, float, int]]:
@@ -84,8 +97,7 @@ class MarketData:
     finalized_until: dict = field(default_factory=lambda: {m: 0 for m in MARKETS})
     # 1m candles [open_time_ms, open, high, low, close, quote_volume, taker_buy_quote], latest last: futures (Tier-0
     # RVOL_1m, the LTF trigger, absorption) and spot (live spot CVD)
-    # 10h: PO3 reads the Asian range 20:00-00:00 New York from 02:00-05:00 NY (240 minutes held at most 21 of its 48
-    # 5m bars: PO3 could never fire - research/replay_missing.md); every other reader takes a time window of it
+    # The minute buffer is a rolling live window; consumers select the time range they need from it.
     minute_klines: deque = field(default_factory=lambda: deque(maxlen=600))
     # Open time of the newest FINAL futures 1m candle (kline x=true): the last deque entry may still be running
     minute_closed_until: int = 0
@@ -654,7 +666,6 @@ class DataFetcher:
         self.flow = FlowStore(capacity=CONFIG.exchange.max_pairs + 40)
         self.whales = WhaleBook()
         self.whale_book = self.whales
-        self.small_caps: set = set()               # eng-99: the small-cap tier of the universe (select_universe)
         from flow import RushBook
         self.rush = RushBook()                     # eng-89: rush orders (one taker order eating several levels)
         self.rush_book = self.rush
@@ -1141,7 +1152,7 @@ class DataFetcher:
         mapping check), the spreads (bookTicker, weight 5) and the ids of every USDT perpetual (market baseline).
         """
         # audit V05: before the loop - every ticker skipped as inactive left it unset for the final log
-        floor = min(CONFIG.exchange.min_24h_quote_volume_usd, CONFIG.exchange.smallcap_min_volume_usd or 1e18)
+        floor = CONFIG.exchange.min_24h_quote_volume_usd
         tickers = await self._rest_call(self.futures_exchange, 'fetch_tickers', priority=0, weight=40)
         quote = CONFIG.exchange.quote_currency
         excluded_types = set(CONFIG.exchange.excluded_underlying_types)
@@ -1174,7 +1185,7 @@ class DataFetcher:
             status = str((market.get('info') or {}).get('status') or 'TRADING').upper()
             if market.get('active') is False or status != 'TRADING':
                 continue
-            if (pinned or quote_vol >= floor) and is_active:      # eng-99: small caps are candidates too
+            if (pinned or quote_vol >= floor) and is_active:
                 # pinned coins first (CONFIG.exchange.pinned_bases), then by volume
                 usdt_pairs.append((s, float('inf') if pinned else quote_vol))
 
@@ -1219,7 +1230,7 @@ class DataFetcher:
         """
         ids = {s: i for i, s in by_id.items()}
         notional = CONFIG.executor.max_notional_usd
-        limit = int((CONFIG.exchange.max_pairs + CONFIG.exchange.smallcap_max) * 1.5)
+        limit = int(CONFIG.exchange.max_pairs * 1.5)
         out: Dict[str, float] = {}
 
         def walk(levels, mid):
@@ -1267,7 +1278,6 @@ class DataFetcher:
         excluded: Dict[str, int] = {}
         selected: List[str] = []
         volume = getattr(self, 'candidate_volume', {})
-        small_pool: List[str] = []
         # eng-102, hysteresis: a coin already in the universe stays while it passes the rules and ranks within 125% of
         # the limit - coins at the edge (WIF, SYRUP, NIL) swapped in and out every hour and each swap restarted EVERY
         # stream (21 restarts a day: flow gaps, incomplete 15m candles, a backfill of the whole universe)
@@ -1281,7 +1291,6 @@ class DataFetcher:
                 selected.append(s)               # pinned: in the universe whatever its data coverage
                 continue
             if volume.get(s, float('inf')) < cfg.min_24h_quote_volume_usd:
-                small_pool.append(s)             # eng-99: the small-cap tier, selected below
                 continue
             if len(selected) + len(reserve) >= spare:
                 # audit N20: the main universe is full, but the pass goes on - a break here never reached the
@@ -1309,28 +1318,10 @@ class DataFetcher:
             elif s in current:
                 reserve.append(s)
         selected += reserve
-        # eng-99: the small caps ($1-10M): listed long enough and a tradable spread, no complete-data rule; only the
-        # small-cap strategies trade them (pools.allows)
-        small: List[str] = []
-        small_spare = int(cfg.smallcap_max * 1.25)
-        for s in small_pool:
-            if len(small) >= small_spare or (len(small) >= cfg.smallcap_max and s not in current):
-                continue
-            listed = int((markets[s].get('info') or {}).get('onboardDate') or 0)
-            spread = self.spreads.get(s)
-            if listed and now_ms - listed < cfg.min_listing_days * 86_400_000:
-                continue
-            if cfg.smallcap_max_spread > 0 and (spread is None or spread > cfg.smallcap_max_spread):
-                continue
-            if self._book_too_thin(s, volume.get(s)):
-                continue
-            small.append(s)
-        self.small_caps = set(small)
-        self.whales.set_ranks(selected + small)
+        self.whales.set_ranks(selected)
         logger.info(f"Universe: {len(selected)} coins with complete data of {len(candidates)} candidates; "
-                    f"excluded {excluded}; + {len(small)} small caps (${cfg.smallcap_min_volume_usd / 1e6:g}-"
-                    f"{cfg.min_24h_quote_volume_usd / 1e6:g}M, {', '.join(cfg.smallcap_strategies)} only)")
-        return selected + small
+                    f"excluded {excluded}")
+        return selected
 
     def _to_spot_symbol(self, futures_symbol: str) -> str:
         """Convert futures symbol (BTC/USDT:USDT) to spot symbol (BTC/USDT)."""
@@ -2027,7 +2018,6 @@ class DataFetcher:
         """The top-down bias of the coin and of BTC (strategies/bias.py) from their closed daily / 4h / weekly candles:
         {'coin': {...}, 'btc': {...}, 'range_mid': the coin's 20-day range middle}."""
         from strategies import bias as htf
-        from strategies import regime as rg
         try:
             out = {}
             cache = self.__dict__.setdefault('_bias_cache', {})
@@ -2035,7 +2025,7 @@ class DataFetcher:
                 if m is None:
                     continue
                 # the daily / 4h / weekly part changes only when one of those candles closes (every 4h boundary is
-                # also the day's and the week's) or the lists are reloaded: cached; the regime reads the live price
+                # also the day's and the week's) or the lists are reloaded: cached.
                 key = (m.symbol, int(now_ms // 14_400_000), len(m.d1), len(m.h4), len(m.w1),
                        m.d1[-1][0] if m.d1 else 0, m.h4[-1][0] if m.h4 else 0, m.w1[-1][0] if m.w1 else 0)
                 hit = cache.get(m.symbol) if isinstance(m, MarketData) else None
@@ -2050,10 +2040,6 @@ class DataFetcher:
                         cache[m.symbol] = (key, part)
                 out[tag] = dict(part[0])
                 out[tag]['bias_daily'] = part[1]     # the tide of daily methods
-                # eng-104: the one regime on the trades' horizon (strategies/regime.py)
-                out[tag]['rg'] = rg.state(htf.closed(list(m.h1), 3_600_000, now_ms),
-                                          htf.closed(list(m.h4), 14_400_000, now_ms),
-                                          htf.closed(list(m.d1), 86_400_000, now_ms), m.last_price)
                 if tag == 'coin':
                     out['range_mid'] = part[2]
             return out
@@ -3552,19 +3538,10 @@ class DataFetcher:
                                extreme_ms, orderflow, flow_usd=flow_usd, spot_usd=spot_usd)
         # the window the readings were taken over (journaled: a REST check can recompute them exactly)
         out['_window'] = [int(since_ms), int(until_ms), int(extreme_ms) if extreme_ms is not None else None]
-        # the classic indicator panel on 15m and 1h (journaled, not a vote: research/indicator_confirms.md decides
-        # which of them confirm an entry)
+        # The indicator panel is journaled as descriptive context, not as an entry vote.
         out['_ind'] = self.indicator_panel(md, direction, until_ms)
-        out['_btc_slope'], out['_atr_1h'] = self.profile_context(md, until_ms)
         out['_dom'] = self.dominance_reading()
         out['_bias'] = self.htf_bias(md, until_ms)
-        btc = self.markets.get('BTC/USDT:USDT')
-        try:
-            from strategies.profiles import btc_regime
-            out['_regime'] = btc_regime([c for c in btc.h4 if c[0] + 4 * 3_600_000 <= until_ms]) if btc is not None else None
-        except Exception as e:
-            errors.report('fetcher.btc_regime', e)
-            out['_regime'] = None
         # the local book's readings at the entry (hot coins only; features, not a vote until the journal proves one):
         # depth imbalance, what was pulled / filled within 1% in the last 5 minutes, the impact of a $50k market order
         book = self.depth.metrics(symbol)
@@ -3573,27 +3550,6 @@ class DataFetcher:
                             if k.startswith(('imbalance_', 'bid_pulled', 'bid_filled', 'ask_pulled', 'ask_filled'))}
             out['_book']['slip_50k_bps'] = self.depth.slippage_bps(symbol, 50_000, direction)
         return out
-
-    def profile_context(self, md: 'MarketData', until_ms: Optional[float] = None):
-        """For the optimized profiles (strategies/profiles.py), as research_optimize.py measured them: BTC's 1h EMA50
-        slope over 10 closed hours and the coin's Wilder ATR14, using bars closed by until_ms."""
-        from strategies.ind_panel import ema
-        until_ms = time.time() * 1000 if until_ms is None else until_ms
-        slope = atr = None
-        try:
-            btc = self.markets.get('BTC/USDT:USDT')
-            btc_h1 = [r for r in btc.h1_long if r[0] + 3_600_000 <= until_ms] if btc is not None else []
-            if len(btc_h1) >= 60:
-                e = ema(np.asarray(btc_h1)[:, 4], 50)
-                slope = float(e[-1] - e[-11])
-            closed = [r for r in md.h1_long if r[0] + 3_600_000 <= until_ms]
-            h = np.asarray(closed) if closed else None
-            if h is not None and len(h) >= 15:
-                from levels import atr_of
-                atr = atr_of(h[-200:].tolist())             # Wilder's ATR14, the bot's one ATR
-        except Exception as e:
-            errors.report('fetcher.profile_context', e, md.symbol)
-        return slope, atr
 
     @staticmethod
     def indicator_panel(md: 'MarketData', direction: int, until_ms: int) -> Dict:

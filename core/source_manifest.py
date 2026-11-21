@@ -6,9 +6,9 @@ strategy is allowed into the working registry only when this manifest contains
 an explicit primary source and the implementation version has been reviewed
 against that source.
 
-The initial v2 manifest is deliberately empty. This is a safety boundary, not
-a claim that the old classes are correct. They remain importable for forensic
-work, but they cannot create cards or orders.
+The manifest is deliberately empty. Legacy playbook implementations removed
+from the live checkout cannot create cards or orders; the remaining shared
+position and market helpers do not make a playbook eligible.
 """
 from __future__ import annotations
 
@@ -39,10 +39,12 @@ class SourceRecord:
             raise ValueError(f"{self.strategy_id}: a retained strategy needs a primary source")
 
 
-# Every legacy registration is explicitly quarantined until a source-backed v2
-# implementation is reviewed. The URLs in the audit document are evidence for
-# the decision, not an approval of the old implementation.
+# Historical identifiers remain here only to prevent accidental admission by
+# future code that consults the legacy map. This is not an independent review
+# of the retired implementations.
 LEGACY_SOURCE_RECORDS: Mapping[str, SourceRecord] = {
+    # Keep the recorded value stable: journal_meta hashes this payload, and
+    # changing descriptive text would make an existing v2 journal fail open.
     name: SourceRecord(name, "REMOVE", notes="Legacy AI-generated implementation is not admitted to v2")
     for name in (
         "continuation", "sweep", "silver_bullet", "wyckoff", "cascade", "breakout",

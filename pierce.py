@@ -1,12 +1,7 @@
-"""Archived descriptive calibration for price excursions beyond levels.
+"""Optional per-kind price-excursion percentiles used as geometric heuristics.
 
-``models/overshoot.json`` records per-kind and per-coin percentiles for
-2025-10-05 through 2026-09-30 (260 coins; see ``research/overshoot.md``).
-The generating script was removed by owner decision and its input data/checksum
-are not present here, so the figures are not reproducible from this checkout.
-The newer-half coverage is a within-sample temporal split, not proof of stable
-future behavior or trading advantage. Runtime uses these values as a heuristic
-when available; missing values remain unavailable.
+These values do not guarantee that a level will hold or establish trading
+advantage. Missing values remain unavailable.
 """
 import json
 import os
