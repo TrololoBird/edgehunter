@@ -497,7 +497,6 @@ class Scanner:
         now_ms = time.time() * 1000
         metrics = self._tier0_metrics(now_ms)
         symbols = list(metrics)
-        await self._score_anomalies(symbols, metrics, now_ms / 1000)
         def finite_or_none(value):
             if value is None:
                 return None
@@ -760,7 +759,6 @@ class Scanner:
         return [(symbol, signal) for symbol, signal in signals
                 if not signal['is_structured'] or symbol in futures_frames]
 
-    @staticmethod
     async def _perform_scan(self):
         spot_frames, futures_frames, funding, closed_until, signature = await self._merge_rows()
         self._accumulate_agg()
@@ -1461,8 +1459,6 @@ class Scanner:
         vol = sig.get('vol_ratio')
         self.regime = rule_regime(trend=trend, volatility=vol)
         sig['regime'] = self.regime
-        success = self.journal.success if self.journal else None
-        sig['p_mature'] = bool(success and success.mature)
         if not sig.get('funding_rate'):
             sig['funding_rate'] = md.funding_rate
 

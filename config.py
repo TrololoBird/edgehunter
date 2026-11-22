@@ -62,6 +62,9 @@ class TimeframeConfig:
     # 99, not 100: Binance futures klines cost weight 1 below limit=100 and 2 from 100
     rest_lookback_candles: int = 501
     rest_timeframe: str = "15m"
+    # Retained higher-timeframe market context used by the scanner and history recovery.
+    h1_candles: int = 200
+    long_history_candles: int = 499
     scan_interval_sec: int = 10
     bulk_funding_interval_sec: int = 30
     oi_update_interval_sec: int = 60

@@ -1764,7 +1764,7 @@ class DataFetcher:
         pools of previous day / week / sessions and the coins' trends must exist for all 300 coins, not only for card
         coins (~600 weight per hour against a ~1400 / minute budget). Waits for the 15m history first (priority).
         """
-        cfg = CONFIG.strategies
+        cfg = CONFIG.timeframe
         logger.info('1h history loader started')
         while self._running and self.baselines_loaded() < len(self.markets) * 0.9:
             await asyncio.sleep(10)

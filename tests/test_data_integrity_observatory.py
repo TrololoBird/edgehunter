@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import sqlite3
 import time
@@ -12,6 +13,76 @@ from journal import SignalJournal
 from stats import _signal_rows
 from webui import JournalReader
 from zones import HOUR_MS, day_levels, session_windows
+
+
+def test_tier0_scan_does_not_call_removed_anomaly_scorer():
+    from indicators import TIER0_COLUMNS
+    from scanner import Scanner
+    from scorer import MarketEventScorer
+
+    symbol = 'BTC/USDT:USDT'
+    scanner = Scanner.__new__(Scanner)
+    scanner.market_data = {symbol: SimpleNamespace(tier0_last_trigger=0.0, is_tier_0_anomaly=False, tier0={})}
+    scanner._tier0_metrics = lambda _now_ms: {symbol: {key: None for key in TIER0_COLUMNS}}
+    scanner.scorer = MarketEventScorer()
+
+    asyncio.run(scanner._check_tier0())
+
+    assert scanner.market_data[symbol].is_tier_0_anomaly is False
+    assert scanner.market_data[symbol].tier0 is not None
+
+
+def test_perform_scan_is_an_instance_method():
+    from scanner import Scanner
+
+    scanner = Scanner.__new__(Scanner)
+    assert list(inspect.signature(scanner._perform_scan).parameters) == []
+
+
+def test_hourly_history_settings_belong_to_timeframe_config():
+    assert CONFIG.timeframe.h1_candles == 200
+    assert CONFIG.timeframe.long_history_candles == 499
+
+
+def test_enrichment_does_not_read_removed_ml_success_model(monkeypatch):
+    import scanner as scanner_module
+    from scanner import Scanner
+
+    monkeypatch.setattr(scanner_module, 'trend_w_of', lambda *_args: None)
+    monkeypatch.setattr(scanner_module, 'us_session', lambda *_args: None)
+    scanner = Scanner.__new__(Scanner)
+    scanner.journal = object()  # the journal has no success-model attribute after ML removal
+    scanner.market_state = {}
+    scanner._contexts = {}
+    scanner._micro = {}
+    scanner._cb_median = None
+    scanner._btc_momentum = lambda: None
+    scanner._shadow_coin = lambda _md: {}
+    scanner._price_of = lambda _symbol: 100.0
+    scanner._btc_bias = lambda: None
+    scanner._positioning_features = lambda _symbol, _md: {}
+    scanner._coinbase_premium = lambda _md: None
+    scanner.ext = SimpleNamespace(market_view=lambda: {}, of=lambda _symbol: {}, kimchi=lambda *_args: None)
+    scanner.fetcher = SimpleNamespace(
+        icebergs=SimpleNamespace(features=lambda _symbol: {}),
+        flow=SimpleNamespace(micro_features=lambda *_args: {}),
+        whales=SimpleNamespace(flow=lambda *_args: None, whale_size=lambda _symbol: None),
+        symbol_map=SimpleNamespace(by_key={}), depth=SimpleNamespace(metrics=lambda _symbol: None),
+        deriv_snapshot=lambda _symbol: {'agg_oi_change_1h': None, 'agg_funding_8h': None,
+                                        'agg_funding_kind': 'unknown', 'oi_venues': {}},
+    )
+    scanner.positioning = SimpleNamespace(ratios={}, hl_summary=lambda _symbol: {
+        'hl_long_usd': 0.0, 'hl_short_usd': 0.0,
+    })
+    md = SimpleNamespace(d1=[], h4=[], w1=[], w1_ref=None, minute_klines=[], quote_volume_24h=0,
+                         trades_subscribed=False, tier0={}, spot_symbol=None, basis=None, book_eaten=None,
+                         funding_rate=None)
+    scanner.market_data = {'BTC/USDT:USDT': md}
+    sig = {}
+
+    scanner._enrich('BTC/USDT:USDT', md, sig)
+
+    assert 'p_mature' not in sig
 
 
 def test_depth_top_returns_no_levels_for_stale_synced_book():
