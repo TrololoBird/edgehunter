@@ -1780,7 +1780,7 @@ class Scanner:
                 scenario = await self._build_scenario_if_history_stable(
                     symbol, list(md.h1), price, now * 1000,
                     btc_closes if btc_valid or symbol.startswith('BTC/') else None,
-                    (), None, self.macro.features(now * 1000), scenario_inputs['daily'],
+                    (), self.macro.features(now * 1000), scenario_inputs['daily'],
                     scenario_inputs['hourly_30d'], symbol=symbol,
                     volume_24h=md.quote_volume_24h or None,
                     btc_candles_1h=list(btc.h1) if btc_valid and btc else None,
