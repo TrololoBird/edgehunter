@@ -3,7 +3,7 @@ import math
 from typing import Dict, List, Optional, Sequence
 
 from config import CONFIG
-from levels import atr_of, resample_htf
+from levels import atr_of
 from zones import RawLevel, Zone, merge
 HOUR_MS = 3_600_000
 # ---------------------------------------------------------------------------------------------------- levels
