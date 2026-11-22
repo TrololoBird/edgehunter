@@ -1300,11 +1300,11 @@ def cards_table(console: Console, rows: List):
 
 
 def report(console: Console, db: str = CONFIG.journal.db_path, days: Optional[float] = None, last: int = 0,
-           all_versions: bool = False):
+           all_versions: bool = False, include_degraded: bool = False):
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        _report(console, conn, db, days, last, all_versions)
+        _report(console, conn, db, days, last, all_versions, include_degraded)
     finally:
         conn.close()
 
@@ -1315,8 +1315,9 @@ def main():
     parser.add_argument("--days", type=float, default=None, help="only signals from the last N days")
     parser.add_argument("--last", type=int, default=0, help="also list the N most recent signals")
     parser.add_argument("--all-versions", action="store_true", help="include rows produced by older signal logic")
+    parser.add_argument("--include-degraded", action="store_true", help="include rows with unavailable/stale input data")
     args = parser.parse_args()
-    report(Console(), args.db, args.days, args.last, args.all_versions)
+    report(Console(), args.db, args.days, args.last, args.all_versions, args.include_degraded)
 
 
 # eng-144: demo trades of the current logic version only (None = every version; rows before eng-144 have none)
@@ -1346,13 +1347,25 @@ def _demo_args(cols) -> tuple:
     return tuple(args)
 
 
-def _report(console: Console, conn: sqlite3.Connection, db: str, days: Optional[float], last: int, all_versions: bool):
+def _signal_rows(conn: sqlite3.Connection, since_ms: int, include_degraded: bool = False):
+    """Rows eligible for performance reports; diagnostic history remains available from the journal API."""
+    cols = {c[1] for c in conn.execute("PRAGMA table_info(signals)")}
+    clauses, args = ["ts_ms >= ?"], [since_ms]
+    for column in ('quarantined', 'eval_failed', 'eval_incomplete'):
+        if column in cols:
+            clauses.append(f"COALESCE({column}, 0) = 0")
+    if not include_degraded:
+        clauses.append("COALESCE(data_quality_ok, 0) = 1" if 'data_quality_ok' in cols else "0")
+    return conn.execute(
+        f"SELECT * FROM signals WHERE {' AND '.join(clauses)} ORDER BY ts_ms", args).fetchall()
+
+
+def _report(console: Console, conn: sqlite3.Connection, db: str, days: Optional[float], last: int,
+            all_versions: bool, include_degraded: bool = False):
     global _DEMO_VERSION
     _DEMO_VERSION = None if all_versions else CONFIG.journal.logic_version
     since = int((time.time() - days * 86400) * 1000) if days else 0
-    signal_cols = {c[1] for c in conn.execute("PRAGMA table_info(signals)")}
-    quarantine_clause = " AND COALESCE(quarantined, 0) = 0" if 'quarantined' in signal_cols else ""
-    raw_rows = conn.execute(f"SELECT * FROM signals WHERE ts_ms >= ?{quarantine_clause} ORDER BY ts_ms", (since,)).fetchall()
+    raw_rows = _signal_rows(conn, since, include_degraded)
     # Historical databases predate the long-horizon columns.  Normalize rows
     # in memory so old evidence remains immutable and reports can still expose
     # the complete current horizon schema.

@@ -1364,7 +1364,7 @@ class Scanner:
         sig['btc_mom_7d'] = self._btc_momentum()                  # eng-100: the market regime (executor risk)
         sig.update(self.market_state)
         sig.update(self._shadow_coin(md))                         # eng-149: NR4 / NR7 / volatility regime (journal)
-        sig.update(self.ext.market)
+        sig.update(self.ext.market_view())
         sig['us_session'] = us_session(time.time())               # eng-133: computed at the card, not cached
         sig.update(self.ext.of(symbol))
         sig['kimchi_prem'] = self.ext.kimchi(symbol, self._price_of(symbol))   # eng-134: shadow only

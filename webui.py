@@ -385,6 +385,8 @@ class JournalReader:
                   'tp2_src', 'tp3_src', 'sl_src', 'zone_src', 'setup_ts_ms', 'of_confirm', 'confirms', 'liq_long_5m',
                   'liq_short_5m', 'top_venue', 'regime', 'entry_fill', 'filled', 'logic_version'):
             out[k] = r[k] if k in keys else None
+        for k in ('data_quality_ok', 'eval_failed', 'eval_incomplete'):
+            out[k] = r[k] if k in keys else None
         out['name'] = _name(r['symbol'])
         out['confirms'] = orjson.loads(out['confirms']) if out.get('confirms') else None
         d = r['direction'] or 0
@@ -417,8 +419,10 @@ class JournalReader:
         finally:
             conn.close()
 
-    def anomaly_stats(self, hours: float) -> List[Dict]:
+    def anomaly_stats(self, hours: float, include_degraded: bool = False) -> List[Dict]:
         rows = self.history('anomaly', hours, limit=20000)
+        rows = [r for r in rows if not r.get('eval_failed') and not r.get('eval_incomplete')
+                and (include_degraded or r.get('data_quality_ok') == 1)]
         groups: Dict[str, List[Dict]] = {}
         for r in rows:
             groups.setdefault(r['group_key'], []).append(r)
@@ -438,11 +442,11 @@ class JournalReader:
         out.sort(key=lambda i: -i['n'])
         return out
 
-    def stats_html(self, days: Optional[float]) -> str:
+    def stats_html(self, days: Optional[float], include_degraded: bool = False) -> str:
         from rich.console import Console
         from stats import report
         console = Console(record=True, file=io.StringIO(), width=180, color_system='truecolor')
-        report(console, self.path, days=days, last=0)
+        report(console, self.path, days=days, last=0, include_degraded=include_degraded)
         return console.export_html(inline_styles=True, code_format='<pre class="rich">{code}</pre>')
 
 
@@ -457,7 +461,7 @@ class WebUI:
         self._last_state: bytes = b'{}'
         self._sending: set = set()
         self._analysis_tasks: set = set()
-        self._stats_task: Optional[asyncio.Task] = None
+        self._stats_tasks: Dict[tuple, asyncio.Task] = {}
         self._stats_html_cache: dict = {}
 
     @property
@@ -892,21 +896,27 @@ class WebUI:
 
     async def _anomaly_stats(self, request):
         hours = self._hours(request, 'hours', 24.0, 24.0 * 31)
-        return self._json(await asyncio.to_thread(self.reader.anomaly_stats, hours))
+        include_degraded = request.query.get('include_degraded', '').lower() in ('1', 'true', 'yes')
+        return self._json(await asyncio.to_thread(self.reader.anomaly_stats, hours, include_degraded))
 
     async def _stats(self, request):
         days = self._hours(request, 'days', None, 90.0)
-        key = days
+        include_degraded = request.query.get('include_degraded', '').lower() in ('1', 'true', 'yes')
+        key = (days, include_degraded)
         cached = self._stats_html_cache.get(key)
         if cached is not None:
             return web.Response(text=cached, content_type='text/html')
-        if self._stats_task is None or self._stats_task.done():
-            self._stats_task = asyncio.create_task(asyncio.to_thread(self.reader.stats_html, days),
-                                                    name='webui-stats-report')
+        task = self._stats_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(self.reader.stats_html, days, include_degraded),
+                                       name='webui-stats-report')
+            self._stats_tasks[key] = task
         try:
-            html = await asyncio.wait_for(asyncio.shield(self._stats_task), timeout=8.0)
+            html = await asyncio.wait_for(asyncio.shield(task), timeout=8.0)
         except asyncio.TimeoutError:
             return web.Response(text='<html><body><p>Статистика рассчитывается. Обновите страницу через несколько секунд.</p></body></html>',
                                 content_type='text/html', status=202)
+        if self._stats_tasks.get(key) is task:
+            self._stats_tasks.pop(key, None)
         self._stats_html_cache[key] = html
         return web.Response(text=html, content_type='text/html')

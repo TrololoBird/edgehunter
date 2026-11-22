@@ -239,7 +239,8 @@ CREATE TABLE IF NOT EXISTS signals (
     ret_15m REAL, ret_1h REAL, ret_3h REAL, ret_4h REAL, ret_6h REAL, ret_8h REAL,
     ret_12h REAL, ret_24h REAL, ret_2d REAL, ret_3d REAL, ret_7d REAL,
     mfe_4h REAL, mae_4h REAL,
-    eval_failed INTEGER NOT NULL DEFAULT 0
+    eval_failed INTEGER NOT NULL DEFAULT 0,
+    eval_incomplete INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_signals_group ON signals(group_key);
@@ -300,6 +301,7 @@ EXTRA_COLUMNS = {
     # Signal-logic version that produced the row (NULL = before versioning)
     'logic_version': 'TEXT',
     'data_quality_ok': 'INTEGER',
+    'eval_incomplete': 'INTEGER NOT NULL DEFAULT 0',
     'demo_eligible': 'INTEGER',
     'quarantined': 'INTEGER', 'quarantine_reason': 'TEXT',
     # Levels of entry rows (levels.py) and their replay (levels.simulate)
@@ -1196,7 +1198,8 @@ class SignalJournal:
                 # replayed as a market fill (next minute's open + slippage) at the default liquidity's slippage
                 f"SELECT id, ts_ms, symbol, price, direction, entry, sl, tp1, tp2, tp3, {rets}, kind, funding_8h, "
                 f"funding_hours, limit_entry, volume_24h, anchor, atr_entry, zone_far FROM signals "
-                f"WHERE COALESCE(quarantined, 0) = 0 AND eval_failed = 0 AND ({pending}) ORDER BY ts_ms LIMIT ?",
+                f"WHERE COALESCE(quarantined, 0) = 0 AND eval_failed = 0 AND COALESCE(eval_incomplete, 0) = 0 "
+                f"AND ({pending}) ORDER BY ts_ms LIMIT ?",
                 (*[due[label] for label in horizons], limit),
             )
             columns = [c[0] for c in cursor.description]
@@ -1326,7 +1329,8 @@ class SignalJournal:
                 "SELECT id, ts_ms, symbol, price, direction, entry, sl, tp1, tp2, tp3, kind, funding_8h, funding_hours, "
                 "limit_entry, volume_24h, anchor, atr_entry, zone_far FROM signals WHERE kind = 'entry' "
                 "AND COALESCE(quarantined, 0) = 0 AND eval_failed = 0 AND entry IS NOT NULL "
-                "AND direction IS NOT NULL AND outcome IN ('OPEN', 'TP1', 'TP2') AND COALESCE(outcome_h, 8) < ? "
+                "AND direction IS NOT NULL AND outcome IN ('OPEN', 'TP1', 'TP2') "
+                "AND COALESCE(eval_incomplete, 0) = 0 AND COALESCE(outcome_h, 8) < ? "
                 "AND ts_ms <= ? AND ts_ms >= ? ORDER BY ts_ms LIMIT ?", (hours, due, since, limit))
             columns = [c[0] for c in cursor.description]
             return [dict(zip(columns, row)) for row in cursor.fetchall()]
@@ -1358,15 +1362,16 @@ class SignalJournal:
     def _store_life(self, row: Dict, klines: List, minutes: int):
         window = klines[:minutes]
         t0 = -(-row['ts_ms'] // 60_000) * 60_000
-        if not window or int(window[0][0]) != t0 or any(int(k[0]) != t0 + i * 60_000 for i, k in enumerate(window)):
-            # a gap (or a delisting) in the minutes: the provisional 8h label stays, marked as final for this row
-            updates = {'outcome_h': CONFIG.journal.outcome_life_h}
+        if (len(window) != minutes or int(window[0][0]) != t0
+                or any(int(k[0]) != t0 + i * 60_000 for i, k in enumerate(window))):
+            # A gap, delisting, or short REST history is not a complete life result. Keep the provisional label
+            # for diagnosis, but exclude the row from performance statistics and do not retry it indefinitely.
+            updates = {'outcome_h': CONFIG.journal.outcome_life_h, 'eval_incomplete': 1}
         else:
             updates = self._replay(row, window)
             updates.update(excursions(row, window))
             updates['outcome_h'] = len(window) // 60
-            if len(window) < minutes:
-                updates['outcome_h'] = CONFIG.journal.outcome_life_h     # the exchange has no more: as long as it gets
+            updates['eval_incomplete'] = 0
         sets = ', '.join(f"{col} = ?" for col in updates)
         with self._lock:
             self.conn.execute(f"UPDATE signals SET {sets} WHERE id = ?", (*updates.values(), row['id']))

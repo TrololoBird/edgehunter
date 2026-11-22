@@ -430,10 +430,10 @@ class DepthBook:
         return (book is not None and book.synced and now - book.recv <= CONFIG.depth.stale_sec
                 and (not book.ts_ms or now * 1000 - book.ts_ms <= (CONFIG.depth.stale_sec + 5) * 1000))
 
-    def top(self, symbol: str, n: int = 20) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+    def top(self, symbol: str, n: int = 20, now: Optional[float] = None) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
         """The best n levels per side (iceberg tracking reads the near book as the old depth20 stream gave it)."""
         book = self.books.get(symbol)
-        if book is None or not book.synced:
+        if not self._fresh(book, time.time() if now is None else now):
             return [], []
         bids = heapq.nlargest(n, book.bids.items())
         asks = heapq.nsmallest(n, book.asks.items())

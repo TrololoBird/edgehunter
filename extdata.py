@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 REST_BOOK_POLL_INTERVAL_SEC = 60.0
 REST_BOOK_FRESH_TTL_SEC = REST_BOOK_POLL_INTERVAL_SEC + 15.0
 REST_BOOK_MAX_AGE_SEC = 120.0
+DERIBIT_TTL_SEC = 900.0
+FUNDING_TTL_SEC = 900.0
+ETF_FILE_TTL_SEC = 3600.0
+TRADFI_TTL_SEC = 3 * 3600.0
 
 DERIBIT = 'https://www.deribit.com/api/v2/public'
 HL = 'https://api.hyperliquid.xyz/info'
@@ -136,6 +140,8 @@ class ExternalData:
             self.market[f'{k}_chg_1h'] = self.market[f'{k}_chg_24h'] = None
         self.market.update({'us_session': None, 'vix_prev': None, 'fng': None, 'etf_flow_1d': None, 'etf_flow_3d': None})
         self.coin: Dict[str, Dict[str, float]] = {}
+        self._market_updated: Dict[str, float] = {}
+        self._coin_updated: Dict[tuple, float] = {}
         # (symbol, venue) -> transport/API/content/freshness outcomes of the last REST book attempt.
         self.book_status: Dict[tuple, Dict[str, object]] = {}
         self._session: Optional[aiohttp.ClientSession] = None
@@ -186,6 +192,60 @@ class ExternalData:
             out[key] = row
         return out
 
+    def _set_market(self, key: str, value, now: Optional[float] = None):
+        if not hasattr(self, '_market_updated'):
+            self._market_updated = {}
+        self.market[key] = value
+        if value is None:
+            self._market_updated.pop(key, None)
+        else:
+            self._market_updated[key] = time.time() if now is None else now
+
+    @staticmethod
+    def _market_ttl(key: str) -> Optional[float]:
+        if key in ('dvol_btc', 'dvol_chg_1h', 'pc_oi_btc'):
+            return DERIBIT_TTL_SEC
+        if key.startswith(('xau_', 'oil_', 'spy_', 'qqq_')):
+            return TRADFI_TTL_SEC
+        if key in ('vix_prev', 'fng'):
+            return SLOW_MAX_AGE_S
+        if key in ('etf_flow_1d', 'etf_flow_3d'):
+            return ETF_FILE_TTL_SEC
+        return None
+
+    def market_view(self, now: Optional[float] = None) -> Dict[str, Optional[float]]:
+        """Return optional market context with expired source values represented as NULL."""
+        now = time.time() if now is None else now
+        out = {}
+        updated_at = getattr(self, '_market_updated', {})
+        for key, value in self.market.items():
+            ttl = self._market_ttl(key)
+            updated = updated_at.get(key)
+            out[key] = None if ttl is not None and (updated is None or now - updated > ttl) else value
+        return out
+
+    def _set_coin(self, symbol: str, key: str, value, now: Optional[float] = None):
+        if not hasattr(self, '_coin_updated'):
+            self._coin_updated = {}
+        self.coin.setdefault(symbol, {})[key] = value
+        stamp = (symbol, key)
+        if value is None:
+            self._coin_updated.pop(stamp, None)
+        else:
+            self._coin_updated[stamp] = time.time() if now is None else now
+
+    def of(self, symbol: str, now: Optional[float] = None) -> Dict[str, Optional[float]]:
+        """Return per-coin external fields, expiring each source independently."""
+        now = time.time() if now is None else now
+        out = {}
+        updated_at = getattr(self, '_coin_updated', {})
+        for key, value in self.coin.get(symbol, {}).items():
+            ttl = FUNDING_TTL_SEC if key == 'funding_spread' else (
+                REST_BOOK_FRESH_TTL_SEC if key.endswith('_book_imb') else None)
+            updated = updated_at.get((symbol, key))
+            out[key] = None if ttl is not None and (updated is None or now - updated > ttl) else value
+        return out
+
     # ------------------------------------------------------------------ eng-133: macro shadow features
     async def macro_loop(self, running):
         """TradFi perpetuals every 5 min; VIX / Fear & Greed / ETF file every 30 min. Journal context only."""
@@ -198,13 +258,14 @@ class ExternalData:
                     c = [float(r[4]) for r in rows]          # CLOSED candles only: c[-1] is the live one
                     if len(c) < 27:
                         raise ValueError('short klines')
-                    self.market[f'{k}_chg_1h'] = (c[-2] / c[-3] - 1) * 100
-                    self.market[f'{k}_chg_24h'] = (c[-2] / c[-26] - 1) * 100
+                    self._set_market(f'{k}_chg_1h', (c[-2] / c[-3] - 1) * 100)
+                    self._set_market(f'{k}_chg_24h', (c[-2] / c[-26] - 1) * 100)
                     self._tradfi_ok[k] = time.time()
                 except Exception as e:
                     logger.debug(f"TradFi shadow feature {k}: {e!r}")
-                    if time.time() - self._tradfi_ok.get(k, 0) > 3 * 3600:        # stale: NULL, never an old value
-                        self.market[f'{k}_chg_1h'] = self.market[f'{k}_chg_24h'] = None
+                    if time.time() - self._tradfi_ok.get(k, 0) > TRADFI_TTL_SEC:
+                        self._set_market(f'{k}_chg_1h', None)
+                        self._set_market(f'{k}_chg_24h', None)
             if time.time() - last_slow > 1800:
                 last_slow = time.time()
                 await self._slow_macro()
@@ -227,23 +288,28 @@ class ExternalData:
                     prev = float(row['CLOSE'])
             if prev is None:
                 raise ValueError('no VIX row before today')
-            self.market['vix_prev'] = prev
+            self._set_market('vix_prev', prev)
             self._slow_fresh('vix_prev')
         except Exception as e:
             self._slow_failed('vix_prev', e)
         try:
             d = await self._json(FNG)
-            self.market['fng'] = float(d['data'][0]['value'])
+            self._set_market('fng', float(d['data'][0]['value']))
             self._slow_fresh('fng')
         except Exception as e:
             self._slow_failed('fng', e)
         try:
             with open(ETF_FILE, encoding='utf-8') as f:
-                self.market['etf_flow_1d'], self.market['etf_flow_3d'] = etf_flows_visible(json.load(f), time.time())
+                one_day, three_day = etf_flows_visible(json.load(f), time.time())
+                self._set_market('etf_flow_1d', one_day)
+                self._set_market('etf_flow_3d', three_day)
         except OSError:
-            pass                                   # no file yet (the Farside timer is not installed): NULL
+            # A removed/unavailable file invalidates the previous snapshot immediately.
+            self._set_market('etf_flow_1d', None)
+            self._set_market('etf_flow_3d', None)
         except Exception as e:
-            self.market['etf_flow_1d'] = self.market['etf_flow_3d'] = None
+            self._set_market('etf_flow_1d', None)
+            self._set_market('etf_flow_3d', None)
             errors.report('extdata.etf_file', e, "etf_flows.json")
 
     def _slow_fresh(self, key: str):
@@ -253,13 +319,10 @@ class ExternalData:
     def _slow_failed(self, key: str, e: Exception):
         logger.debug(f"{key} shadow feature: {e!r}")
         if time.time() - self._slow_ok.get(key, 0) > SLOW_MAX_AGE_S:          # stale: NULL, one WARNING
-            self.market[key] = None
+            self._set_market(key, None)
             if key not in self._slow_stale:
                 self._slow_stale.add(key)
                 errors.report('extdata.slow_macro', e, f"{key} not refreshed for 2 days")
-
-    def of(self, symbol: str) -> Dict[str, float]:
-        return self.coin.get(symbol, {})
 
     # ------------------------------------------------------------------ eng-134: Upbit (kimchi premium)
     async def _upbit_ticker_chunk(self, markets: list[str], invalid: list[str]) -> list:
@@ -341,30 +404,38 @@ class ExternalData:
         return prem if abs(prem) <= 30 else None
 
     # ------------------------------------------------------------------ Deribit
+    async def refresh_deribit(self):
+        try:
+            now = int(time.time() * 1000)
+            d = await self._json(f"{DERIBIT}/get_volatility_index_data?currency=BTC&start_timestamp="
+                                 f"{now - 4 * 3_600_000}&end_timestamp={now}&resolution=3600")
+            rows = (d.get('result') or {}).get('data') or []
+            if len(rows) >= 2:
+                last, prev = rows[-1][4], rows[-2][4]
+                self._set_market('dvol_btc', float(last))
+                self._set_market('dvol_chg_1h', float(last) - float(prev))
+                if abs(last - prev) >= 3:
+                    logger.warning(f"Market anomaly: BTC DVOL {prev:.1f} -> {last:.1f} in 1h")
+            else:
+                self._set_market('dvol_btc', None)
+                self._set_market('dvol_chg_1h', None)
+            b = await self._json(f"{DERIBIT}/get_book_summary_by_currency?currency=BTC&kind=option")
+            puts = calls = 0.0
+            for o in b.get('result') or []:
+                name, oi = o.get('instrument_name', ''), float(o.get('open_interest') or 0)
+                if name.endswith('-P'):
+                    puts += oi
+                elif name.endswith('-C'):
+                    calls += oi
+            self._set_market('pc_oi_btc', puts / calls if calls else None)
+        except Exception as e:
+            for key in ('dvol_btc', 'dvol_chg_1h', 'pc_oi_btc'):
+                self._set_market(key, None)
+            errors.report('extdata.deribit_loop', e, "Deribit")
+
     async def deribit_loop(self, running):
         while running():
-            try:
-                now = int(time.time() * 1000)
-                d = await self._json(f"{DERIBIT}/get_volatility_index_data?currency=BTC&start_timestamp="
-                                     f"{now - 4 * 3_600_000}&end_timestamp={now}&resolution=3600")
-                rows = (d.get('result') or {}).get('data') or []
-                if len(rows) >= 2:
-                    last, prev = rows[-1][4], rows[-2][4]
-                    self.market['dvol_btc'] = float(last)
-                    self.market['dvol_chg_1h'] = float(last) - float(prev)
-                    if abs(last - prev) >= 3:
-                        logger.warning(f"Market anomaly: BTC DVOL {prev:.1f} -> {last:.1f} in 1h")
-                b = await self._json(f"{DERIBIT}/get_book_summary_by_currency?currency=BTC&kind=option")
-                puts = calls = 0.0
-                for o in b.get('result') or []:
-                    name, oi = o.get('instrument_name', ''), float(o.get('open_interest') or 0)
-                    if name.endswith('-P'):
-                        puts += oi
-                    elif name.endswith('-C'):
-                        calls += oi
-                self.market['pc_oi_btc'] = puts / calls if calls else None
-            except Exception as e:
-                errors.report('extdata.deribit_loop', e, "Deribit")
+            await self.refresh_deribit()
             await asyncio.sleep(300)
 
     # ------------------------------------------------------------------ Hyperliquid predicted fundings
@@ -393,8 +464,11 @@ class ExternalData:
                         hours = float(v.get('fundingIntervalHours') or 8) or 8
                         rates.append(float(v['fundingRate']) * 8 / hours)
                     if len(rates) >= 2:
-                        self.coin.setdefault(key, {})['funding_spread'] = max(rates) - min(rates)
+                        self._set_coin(key, 'funding_spread', max(rates) - min(rates))
             except Exception as e:
+                for symbol, fields in self.coin.items():
+                    if 'funding_spread' in fields:
+                        self._set_coin(symbol, 'funding_spread', None)
                 errors.report('extdata.funding_loop', e, "predictedFundings")
             await asyncio.sleep(300)
 
@@ -514,6 +588,8 @@ class ExternalData:
                 for venue, market, url, code_key, parser, imbalance in sources:
                     if market is None:
                         continue
+                    field = f'{venue}_book_imb'
+                    self._set_coin(key, field, None)
                     state = {'transport_success': False, 'api_success': False,
                              'valid_market_data': False, 'fresh': False, 'error': None}
                     self.book_status[(key, venue)] = state
@@ -526,7 +602,7 @@ class ExternalData:
                             state['error'] = 'invalid API response or snapshot'
                             raise ValueError(f'{venue} API response or book snapshot invalid')
                         state['valid_market_data'] = True
-                        self.coin.setdefault(key, {})[f'{venue}_book_imb'] = imbalance(book)
+                        self._set_coin(key, field, imbalance(book))
                         state.update(fresh=True, received_at=time.time())
                         valid_any = True
                     except Exception as e:
